@@ -256,6 +256,39 @@ async def count_all_channels(session: AsyncSession) -> int:
     return int((await session.scalar(select(func.count(Channel.id)))) or 0)
 
 
+async def get_public_channels(
+    session: AsyncSession,
+    *,
+    limit: int = 10,
+    offset: int = 0,
+) -> list[Channel]:
+    """Return active, public channels that have at least one active tariff."""
+    stmt = (
+        select(Channel)
+        .options(selectinload(Channel.tariffs))
+        .where(
+            Channel.is_active.is_(True),
+            Channel.is_public.is_(True),
+            Channel.tariffs.any(Tariff.is_active.is_(True)),
+        )
+        .order_by(Channel.id.desc())
+        .offset(max(0, offset))
+        .limit(max(1, limit))
+    )
+    result = await session.scalars(stmt)
+    return list(result.all())
+
+
+async def count_public_channels(session: AsyncSession) -> int:
+    """Count active, public channels that have at least one active tariff."""
+    stmt = select(func.count(Channel.id)).where(
+        Channel.is_active.is_(True),
+        Channel.is_public.is_(True),
+        Channel.tariffs.any(Tariff.is_active.is_(True)),
+    )
+    return int((await session.scalar(stmt)) or 0)
+
+
 async def create_channel(
     session: AsyncSession,
     *,
@@ -285,6 +318,7 @@ async def update_channel(
     description: str | None = None,
     set_description: bool = False,
     is_active: bool | None = None,
+    is_public: bool | None = None,
 ) -> Channel:
     if title is not None:
         channel.title = title
@@ -292,6 +326,8 @@ async def update_channel(
         channel.description = description
     if is_active is not None:
         channel.is_active = is_active
+    if is_public is not None:
+        channel.is_public = is_public
     await session.commit()
     await session.refresh(channel)
     return channel

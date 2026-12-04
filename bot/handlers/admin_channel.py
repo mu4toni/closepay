@@ -138,6 +138,7 @@ async def _render_channel_card(
     deeplink = build_channel_deeplink(resolved_username, channel.id)
 
     status_text = "🟢 Активен" if channel.is_active else "⏸ Приостановлен"
+    public_text = "Да (виден в каталоге)" if channel.is_public else "Нет (только по ссылке)"
     description_text = (
         escape_html(channel.description) if channel.description else "<i>Не указано</i>"
     )
@@ -159,6 +160,7 @@ async def _render_channel_card(
     text = (
         f"📢 <b>{escape_html(channel.title)}</b>\n"
         f"Статус: {status_text}\n"
+        f"👁 В каталоге: <b>{public_text}</b>\n"
         f"👥 Активных подписчиков: <b>{active_subscribers}</b>\n\n"
         f"📝 <b>Описание:</b>\n{description_text}\n\n"
         f"💳 <b>Тарифы</b> <i>(нажмите на тариф для управления)</i>:\n"
@@ -670,6 +672,42 @@ async def cb_view_channel(
             edit=True,
         )
     await safe_answer_callback(callback)
+
+
+@router.callback_query(OwnerChannelCB.filter(F.action == "toggle_public"))
+async def cb_toggle_channel_public(
+    callback: CallbackQuery,
+    callback_data: OwnerChannelCB,
+    bot: Bot,
+    session: AsyncSession,
+) -> None:
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
+    if channel is None:
+        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+        return
+
+    updated = await db.update_channel(session, channel, is_public=not channel.is_public)
+    notice = (
+        "Канал добавлен в общий каталог."
+        if updated.is_public
+        else "Канал скрыт из каталога (доступен только по прямой ссылке)."
+    )
+
+    if isinstance(callback.message, Message):
+        await _show_channel_card_message(
+            callback.message,
+            session,
+            bot,
+            updated,
+            edit=True,
+        )
+    await safe_answer_callback(callback, notice)
 
 
 @router.callback_query(OwnerChannelCB.filter(F.action == "toggle_active"))

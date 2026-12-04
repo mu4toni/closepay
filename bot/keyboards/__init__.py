@@ -1,5 +1,6 @@
 from bot.keyboards.callbacks import (
     BuyTariffCB,
+    CatalogPageCB,
     CheckPaymentCB,
     GrantAccessActionCB,
     GrantAccessDaysCB,
@@ -17,6 +18,7 @@ from bot.keyboards.callbacks import (
 from bot.keyboards.inline import (
     back_to_main_kb,
     cancel_fsm_kb,
+    catalog_channels_kb,
     channel_card_kb,
     channel_connected_kb,
     channel_stats_kb,
@@ -42,6 +44,7 @@ from bot.keyboards.inline import (
 
 __all__ = [
     "BuyTariffCB",
+    "CatalogPageCB",
     "CheckPaymentCB",
     "GrantAccessActionCB",
     "GrantAccessDaysCB",
@@ -57,6 +60,7 @@ __all__ = [
     "TariffDurationCB",
     "back_to_main_kb",
     "cancel_fsm_kb",
+    "catalog_channels_kb",
     "channel_card_kb",
     "channel_connected_kb",
     "channel_stats_kb",

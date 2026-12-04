@@ -8,6 +8,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from bot.database.models import Channel, Subscription, SubscriptionStatus, Tariff, User
 from bot.keyboards.callbacks import (
     BuyTariffCB,
+    CatalogPageCB,
     CheckPaymentCB,
     GrantAccessActionCB,
     GrantAccessDaysCB,
@@ -27,6 +28,10 @@ from bot.utils.formatting import format_duration, format_tariff_prices, utcnow
 
 def main_menu_kb(*, is_admin: bool = False) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
+    builder.button(
+        text="🛍 Каталог каналов",
+        callback_data=MenuCB(action="catalog"),
+    )
     builder.button(
         text="➕ Подключить канал",
         callback_data=MenuCB(action="connect_channel"),
@@ -157,6 +162,19 @@ def channel_card_kb(channel: Channel, tariffs: list[Tariff]) -> InlineKeyboardMa
                     channel_id=channel.id,
                 ).pack(),
             ),
+        ]
+    )
+
+    public_label = "👁 В каталоге: Да" if channel.is_public else "👁 В каталоге: Нет"
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=public_label,
+                callback_data=OwnerChannelCB(
+                    action="toggle_public",
+                    channel_id=channel.id,
+                ).pack(),
+            )
         ]
     )
 
@@ -584,6 +602,58 @@ def renew_subscription_kb(
         callback_data=SubscriberChannelCB(channel_id=channel_id),
     )
     return builder.as_markup()
+
+
+def catalog_channels_kb(
+    channels: list[Channel],
+    *,
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for channel in channels:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"📢 {channel.title[:44]}",
+                    callback_data=SubscriberChannelCB(channel_id=channel.id).pack(),
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav_row: list[InlineKeyboardButton] = []
+        if page > 1:
+            nav_row.append(
+                InlineKeyboardButton(
+                    text="⬅️ Назад",
+                    callback_data=CatalogPageCB(page=page - 1).pack(),
+                )
+            )
+        nav_row.append(
+            InlineKeyboardButton(
+                text=f"{page}/{total_pages}",
+                callback_data=CatalogPageCB(page=page).pack(),
+            )
+        )
+        if page < total_pages:
+            nav_row.append(
+                InlineKeyboardButton(
+                    text="Вперёд ➡️",
+                    callback_data=CatalogPageCB(page=page + 1).pack(),
+                )
+            )
+        rows.append(nav_row)
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🏠 Главное меню",
+                callback_data=MenuCB(action="main").pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def my_subscriptions_kb(subscriptions: list[Subscription]) -> InlineKeyboardMarkup:

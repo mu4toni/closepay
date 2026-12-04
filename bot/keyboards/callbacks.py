@@ -40,6 +40,12 @@ class SubscriberInviteCB(CallbackData, prefix="sinv"):
     channel_id: int
 
 
+class CatalogPageCB(CallbackData, prefix="catp"):
+    """Pagination for the public channel catalog."""
+
+    page: int = 1
+
+
 class BuyTariffCB(CallbackData, prefix="buy"):
     """Select a tariff for payment."""
 

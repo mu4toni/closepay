@@ -109,6 +109,12 @@ class Channel(Base):
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    is_public: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default="false",
+        nullable=False,
+    )
 
     owner: Mapped[User] = relationship("User", back_populates="channels")
     tariffs: Mapped[list[Tariff]] = relationship(

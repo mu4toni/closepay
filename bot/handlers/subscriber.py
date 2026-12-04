@@ -20,12 +20,14 @@ from bot.database import requests as db
 from bot.database.models import Channel, PaymentProvider, PaymentStatus, SubscriptionStatus, Tariff
 from bot.keyboards import (
     BuyTariffCB,
+    CatalogPageCB,
     CheckPaymentCB,
     MenuCB,
     PayMethodCB,
     SubscriberChannelCB,
     SubscriberInviteCB,
     back_to_main_kb,
+    catalog_channels_kb,
     invite_link_kb,
     invoice_pay_kb,
     my_subscriptions_kb,
@@ -50,6 +52,7 @@ logger = logging.getLogger(__name__)
 router = Router(name="subscriber")
 
 INVOICE_PAYLOAD_PREFIX = "sub"
+CATALOG_PAGE_SIZE = 10
 
 
 def _build_invoice_payload(channel_id: int, tariff_id: int) -> str:
@@ -352,6 +355,108 @@ async def cb_get_subscriber_invite_link(
             reply_markup=invite_link_kb(invite_link.invite_link),
         )
     await safe_answer_callback(callback, "Одноразовая ссылка создана!")
+
+
+async def _show_catalog_page(
+    callback: CallbackQuery,
+    session: AsyncSession,
+    *,
+    page: int,
+    settings: Settings | None = None,
+) -> None:
+    total = await db.count_public_channels(session)
+    total_pages = max(1, (total + CATALOG_PAGE_SIZE - 1) // CATALOG_PAGE_SIZE)
+    current_page = min(max(1, page), total_pages)
+    offset = (current_page - 1) * CATALOG_PAGE_SIZE
+
+    channels = (
+        await db.get_public_channels(
+            session,
+            limit=CATALOG_PAGE_SIZE,
+            offset=offset,
+        )
+        if total > 0
+        else []
+    )
+    sbp_enabled = _is_sbp_enabled(settings)
+
+    if total == 0:
+        text = (
+            "🛍 <b>Каталог каналов</b>\n\n"
+            "В каталоге пока нет открытых каналов. Вы можете перейти в нужный "
+            "канал по прямой пригласительной ссылке от его владельца."
+        )
+    else:
+        lines = [
+            f"🛍 <b>Каталог каналов</b> (стр. <b>{current_page}/{total_pages}</b>)\n"
+        ]
+        for idx, ch in enumerate(channels, start=offset + 1):
+            active_tariffs = [t for t in ch.tariffs if t.is_active]
+            price_hints: list[str] = []
+            if sbp_enabled:
+                rub_prices = [t.price_rub for t in active_tariffs if (t.price_rub or 0) > 0]
+                if rub_prices:
+                    price_hints.append(f"от {min(rub_prices)} ₽")
+            stars_prices = [t.price_stars for t in active_tariffs if (t.price_stars or 0) > 0]
+            if stars_prices:
+                price_hints.append(f"от {min(stars_prices)} ⭐")
+            price_str = f" — {' / '.join(price_hints)}" if price_hints else ""
+
+            entry = f"{idx}. <b>{escape_html(ch.title)}</b>{price_str}"
+            if ch.description:
+                short_desc = ch.description.strip().replace("\n", " ")
+                if len(short_desc) > 80:
+                    short_desc = short_desc[:77].rstrip() + "..."
+                entry += f"\n    <i>{escape_html(short_desc)}</i>"
+            lines.append(entry)
+        lines.append("\nВыберите канал ниже, чтобы посмотреть тарифы и оформить подписку:")
+        text = "\n".join(lines)
+
+    if isinstance(callback.message, Message):
+        await safe_edit_text(
+            callback.message,
+            text,
+            reply_markup=catalog_channels_kb(
+                channels,
+                page=current_page,
+                total_pages=total_pages,
+            ),
+        )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(MenuCB.filter(F.action == "catalog"))
+async def cb_open_catalog(
+    callback: CallbackQuery,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    await state.clear()
+    await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    await _show_catalog_page(callback, session, page=1, settings=settings)
+
+
+@router.callback_query(CatalogPageCB.filter())
+async def cb_catalog_page(
+    callback: CallbackQuery,
+    callback_data: CatalogPageCB,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    await state.clear()
+    await _show_catalog_page(
+        callback,
+        session,
+        page=callback_data.page,
+        settings=settings,
+    )
 
 
 @router.callback_query(MenuCB.filter(F.action == "my_subscriptions"))
