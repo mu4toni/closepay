@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import hmac
 import logging
+import os
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BotCommand, Update
 from fastapi import FastAPI, Header, HTTPException, Query, Request, status
 from pydantic import ValidationError
+from sqlalchemy import text
 
 from bot.runtime import get_runtime, shutdown_runtime
 from bot.services import check_subscriptions
@@ -20,6 +24,72 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger(__name__)
+
+_URL_CREDENTIALS_RE = re.compile(
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^\s/]+)(@)"
+)
+_DSN_PASSWORD_RE = re.compile(
+    r"""(?i)(\bpassword\s*=\s*)('[^']*'|"[^"]*"|\S+)"""
+)
+
+
+def _extract_url_passwords(database_url: str | None) -> list[str]:
+    """Extract raw and percent-decoded password candidates from a database URL."""
+    if not database_url:
+        return []
+
+    candidates: set[str] = set()
+    raw = database_url.strip()
+    parsed_password: str | None = None
+
+    try:
+        parsed = urlsplit(raw)
+        if parsed.password:
+            parsed_password = parsed.password
+            candidates.add(parsed_password)
+            candidates.add(unquote(parsed_password))
+    except ValueError:
+        pass
+
+    if "://" in raw:
+        after_scheme = raw.split("://", 1)[1]
+        has_special_in_userinfo = (
+            parsed_password is None
+            or "#" in raw
+            or ("@" in after_scheme and "?" in after_scheme.split("@", 1)[0])
+        )
+        if has_special_in_userinfo and "@" in after_scheme:
+            userinfo = after_scheme.rsplit("@", 1)[0]
+            if ":" in userinfo:
+                raw_password = userinfo.split(":", 1)[1]
+                if raw_password:
+                    candidates.add(raw_password)
+                    candidates.add(unquote(raw_password))
+
+    return sorted((item for item in candidates if len(item) >= 3), key=len, reverse=True)
+
+
+def _sanitize_db_error(message: str, database_url: str | None = None) -> str:
+    """Redact credentials and DATABASE_URL passwords from an error description."""
+    if not message:
+        return ""
+
+    sanitized = message
+    if database_url:
+        raw_url = database_url.strip()
+        if raw_url and raw_url in sanitized:
+            sanitized = sanitized.replace(
+                raw_url,
+                _URL_CREDENTIALS_RE.sub(r"\1***\3", raw_url),
+            )
+
+    sanitized = _URL_CREDENTIALS_RE.sub(r"\1***\3", sanitized)
+    sanitized = _DSN_PASSWORD_RE.sub(r"\1***", sanitized)
+
+    for secret in _extract_url_passwords(database_url):
+        sanitized = sanitized.replace(secret, "***")
+
+    return sanitized
 
 
 def _secrets_match(provided: str | None, expected: str) -> bool:
@@ -44,7 +114,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         await runtime.ensure_db_initialized()
     except Exception as exc:
         # Log and allow worker startup; endpoints will retry initialization on request.
-        logger.warning("Deferred startup initialization due to error: %s", exc)
+        logger.warning(
+            "Deferred startup initialization due to error: %s",
+            _sanitize_db_error(str(exc), os.getenv("DATABASE_URL")),
+        )
     yield
     await shutdown_runtime()
 
@@ -61,6 +134,51 @@ app = FastAPI(
 async def healthcheck() -> dict[str, str]:
     """Lightweight liveness check endpoint."""
     return {"status": "ok", "service": "paywall-bot"}
+
+
+@app.get("/api/health/db")
+async def healthcheck_db() -> dict[str, Any]:
+    """Verify database schema initialization and live connectivity via SELECT 1."""
+    database_url: str | None = os.getenv("DATABASE_URL")
+    try:
+        runtime = get_runtime()
+        database_url = runtime.settings.DATABASE_URL
+        await runtime.ensure_db_initialized()
+        async with runtime.session_maker() as session:
+            await session.execute(text("SELECT 1"))
+    except ValidationError as exc:
+        error_parts: list[str] = []
+        for err in exc.errors():
+            loc = ".".join(str(part) for part in err.get("loc", ()))
+            msg = str(err.get("msg", "invalid"))
+            error_parts.append(f"{loc}: {msg}" if loc else msg)
+        safe_message = _sanitize_db_error("; ".join(error_parts), database_url)
+        detail = f"Database health check failed (ValidationError): {safe_message}"
+        logger.error("%s", detail)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=detail,
+        ) from exc
+    except Exception as exc:
+        orig = getattr(exc, "orig", None)
+        root_exc = orig if isinstance(orig, BaseException) else exc
+        error_type = type(root_exc).__name__
+        raw_message = str(root_exc).strip() or str(exc).strip()
+        if not raw_message and isinstance(root_exc, TimeoutError):
+            raw_message = "Connection timed out."
+        safe_message = _sanitize_db_error(raw_message, database_url)
+        detail = (
+            f"Database health check failed ({error_type}): {safe_message}"
+            if safe_message
+            else f"Database health check failed ({error_type})."
+        )
+        logger.error("%s", detail)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=detail,
+        ) from exc
+
+    return {"ok": True, "db": "connected"}
 
 
 @app.post("/api/webhook")

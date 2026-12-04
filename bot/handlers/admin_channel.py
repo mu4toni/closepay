@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
@@ -20,24 +21,40 @@ from aiogram.types import (
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.database import requests as db
-from bot.database.models import Channel
+from bot.database.models import Channel, Tariff, User
 from bot.keyboards import (
+    GrantAccessActionCB,
+    GrantAccessDaysCB,
+    GrantAccessTariffCB,
     MenuCB,
     OwnerChannelCB,
+    OwnerSubscribersCB,
     OwnerTariffCB,
     TariffDurationCB,
     cancel_fsm_kb,
     channel_card_kb,
     channel_connected_kb,
     channel_stats_kb,
+    channel_subscribers_kb,
+    grant_access_options_kb,
+    invite_link_kb,
     main_menu_kb,
     my_channels_kb,
+    tariff_card_kb,
+    tariff_delete_confirm_kb,
     tariff_duration_kb,
 )
-from bot.states import ConnectChannelStates, CreateTariffStates, EditChannelStates
+from bot.states import (
+    ConnectChannelStates,
+    CreateTariffStates,
+    EditChannelStates,
+    EditTariffStates,
+    GrantAccessStates,
+)
 from bot.utils import (
     build_channel_deeplink,
     escape_html,
+    format_datetime,
     format_duration,
     safe_answer_callback,
     safe_edit_text,
@@ -52,6 +69,9 @@ MAX_TARIFF_NAME_LENGTH = 64
 MIN_STARS_PRICE = 1
 MAX_STARS_PRICE = 100_000
 MAX_DESCRIPTION_LENGTH = 500
+SUBSCRIBERS_PAGE_SIZE = 10
+MAX_GRANT_DAYS = 3650
+_USERNAME_RE = re.compile(r"^@[A-Za-z][A-Za-z0-9_]{3,31}$")
 
 
 # ---------------------------------------------------------------------------
@@ -103,7 +123,7 @@ async def _render_channel_card(
         f"Статус: {status_text}\n"
         f"👥 Активных подписчиков: <b>{active_subscribers}</b>\n\n"
         f"📝 <b>Описание:</b>\n{description_text}\n\n"
-        f"💳 <b>Тарифы</b> <i>(нажмите на тариф ниже, чтобы вкл/выкл)</i>:\n"
+        f"💳 <b>Тарифы</b> <i>(нажмите на тариф для управления)</i>:\n"
         f"{tariffs_block}\n\n"
         f"🔗 <b>Ссылка для подписчиков:</b>\n"
         f"<code>{escape_html(deeplink)}</code>"
@@ -124,6 +144,63 @@ async def _show_channel_card_message(
     if prefix_notice:
         text = f"{prefix_notice}\n\n{text}"
     markup = channel_card_kb(channel, tariffs)
+    if edit:
+        await safe_edit_text(message, text, reply_markup=markup)
+    else:
+        await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+def _format_user_label(user: User) -> str:
+    safe_name = escape_html(user.full_name)
+    if user.username:
+        return f"@{escape_html(user.username)} ({safe_name})"
+    return f"{safe_name} (<code>{user.telegram_id}</code>)"
+
+
+async def _render_tariff_card(
+    session: AsyncSession,
+    channel: Channel,
+    tariff: Tariff,
+) -> tuple[str, bool]:
+    sub_count = await db.count_tariff_subscriptions(session, tariff.id)
+    pay_count = await db.count_tariff_payments(session, tariff.id)
+    can_delete = sub_count == 0 and pay_count == 0
+
+    status_text = (
+        "✅ Активен (виден подписчикам)"
+        if tariff.is_active
+        else "⏸ Скрыт от новых подписчиков"
+    )
+    duration = format_duration(tariff.duration_days)
+    lines = [
+        f"💳 <b>Тариф «{escape_html(tariff.name)}»</b>",
+        f"📢 Канал: <b>{escape_html(channel.title)}</b>\n",
+        f"⭐ Цена: <b>{tariff.price_stars} ⭐</b>",
+        f"📅 Срок доступа: <b>{duration}</b>",
+        f"📌 Статус: {status_text}",
+        f"👥 Записей о подписках: <b>{sub_count}</b>",
+    ]
+    if not can_delete:
+        lines.append(
+            "\nℹ️ <i>По этому тарифу уже есть записи в подписках/оплатах, поэтому "
+            "удалить его нельзя — вы можете только скрыть его от новых покупателей.</i>"
+        )
+    return "\n".join(lines), can_delete
+
+
+async def _show_tariff_card_message(
+    message: Message,
+    session: AsyncSession,
+    channel: Channel,
+    tariff: Tariff,
+    *,
+    edit: bool = True,
+    prefix_notice: str | None = None,
+) -> None:
+    text, can_delete = await _render_tariff_card(session, channel, tariff)
+    if prefix_notice:
+        text = f"{prefix_notice}\n\n{text}"
+    markup = tariff_card_kb(channel.id, tariff, can_delete=can_delete)
     if edit:
         await safe_edit_text(message, text, reply_markup=markup)
     else:
@@ -230,6 +307,7 @@ async def cb_cancel_fsm(
 ) -> None:
     data = await state.get_data()
     channel_id = data.get("channel_id")
+    tariff_id = data.get("tariff_id")
     await state.clear()
 
     if isinstance(callback.message, Message):
@@ -242,6 +320,23 @@ async def cb_cancel_fsm(
         if isinstance(channel_id, int):
             channel = await db.get_owner_channel(session, channel_id, user.id)
             if channel is not None:
+                if isinstance(tariff_id, int):
+                    tariff = await db.get_tariff_by_id(
+                        session,
+                        tariff_id,
+                        channel_id=channel.id,
+                    )
+                    if tariff is not None:
+                        await _show_tariff_card_message(
+                            callback.message,
+                            session,
+                            channel,
+                            tariff,
+                            edit=True,
+                        )
+                        await safe_answer_callback(callback, "Действие отменено.")
+                        return
+
                 await _show_channel_card_message(
                     callback.message,
                     session,
@@ -631,6 +726,9 @@ async def cb_channel_stats(
 
     text = (
         f"📊 <b>Статистика канала «{escape_html(channel.title)}»</b>\n\n"
+        f"💰 <b>Выручка (Telegram Stars):</b>\n"
+        f"  • За всё время: <b>{stats.total_revenue_stars} ⭐</b>\n"
+        f"  • За последние 30 дней: <b>{stats.revenue_30d_stars} ⭐</b>\n\n"
         f"👥 Активных подписчиков: <b>{stats.active_subscribers}</b>\n"
         f"♾ Из них бессрочных: <b>{stats.lifetime_subscribers}</b>\n"
         f"⏳ Истекают в ближайшие 3 дня: <b>{stats.expiring_soon_subscribers}</b>\n"
@@ -930,4 +1028,1044 @@ async def process_tariff_duration_text_fallback(message: Message) -> None:
     await message.answer(
         "⚠️ Выберите срок действия с помощью кнопок ниже:",
         reply_markup=tariff_duration_kb(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tariff management: view, toggle, edit name/price, delete
+# ---------------------------------------------------------------------------
+
+
+@router.callback_query(OwnerTariffCB.filter(F.action == "view"))
+async def cb_view_tariff(
+    callback: CallbackQuery,
+    callback_data: OwnerTariffCB,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    await state.clear()
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
+    if channel is None:
+        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+        return
+
+    tariff = await db.get_tariff_by_id(
+        session,
+        callback_data.tariff_id,
+        channel_id=channel.id,
+    )
+    if tariff is None:
+        await safe_answer_callback(callback, "Тариф не найден.", show_alert=True)
+        return
+
+    if isinstance(callback.message, Message):
+        await _show_tariff_card_message(
+            callback.message,
+            session,
+            channel,
+            tariff,
+            edit=True,
+        )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(OwnerTariffCB.filter(F.action == "toggle_card"))
+async def cb_toggle_tariff_in_card(
+    callback: CallbackQuery,
+    callback_data: OwnerTariffCB,
+    session: AsyncSession,
+) -> None:
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
+    if channel is None:
+        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+        return
+
+    tariff = await db.get_tariff_by_id(
+        session,
+        callback_data.tariff_id,
+        channel_id=channel.id,
+    )
+    if tariff is None:
+        await safe_answer_callback(callback, "Тариф не найден.", show_alert=True)
+        return
+
+    updated = await db.toggle_tariff_active(session, tariff)
+    notice = f"Тариф «{updated.name}» {'включён' if updated.is_active else 'скрыт'}."
+
+    if isinstance(callback.message, Message):
+        await _show_tariff_card_message(
+            callback.message,
+            session,
+            channel,
+            updated,
+            edit=True,
+        )
+    await safe_answer_callback(callback, notice)
+
+
+@router.callback_query(OwnerTariffCB.filter(F.action == "edit_name"))
+async def cb_start_edit_tariff_name(
+    callback: CallbackQuery,
+    callback_data: OwnerTariffCB,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
+    if channel is None:
+        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+        return
+
+    tariff = await db.get_tariff_by_id(
+        session,
+        callback_data.tariff_id,
+        channel_id=channel.id,
+    )
+    if tariff is None:
+        await safe_answer_callback(callback, "Тариф не найден.", show_alert=True)
+        return
+
+    await state.set_state(EditTariffStates.waiting_for_name)
+    await state.update_data(channel_id=channel.id, tariff_id=tariff.id)
+
+    text = (
+        f"✏️ <b>Редактирование названия тарифа</b>\n\n"
+        f"Текущее название: <b>{escape_html(tariff.name)}</b>\n"
+        f"Отправьте новое название (от 1 до {MAX_TARIFF_NAME_LENGTH} символов):"
+    )
+    if isinstance(callback.message, Message):
+        await safe_edit_text(callback.message, text, reply_markup=cancel_fsm_kb())
+    await safe_answer_callback(callback)
+
+
+@router.message(EditTariffStates.waiting_for_name, F.text)
+async def process_edit_tariff_name(
+    message: Message,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    if message.from_user is None or message.text is None:
+        return
+
+    new_name = message.text.strip()
+    if not new_name or len(new_name) > MAX_TARIFF_NAME_LENGTH:
+        await message.answer(
+            f"❌ Название тарифа должно содержать от 1 до {MAX_TARIFF_NAME_LENGTH} символов. "
+            "Попробуйте снова:",
+            reply_markup=cancel_fsm_kb(),
+        )
+        return
+
+    data = await state.get_data()
+    channel_id = data.get("channel_id")
+    tariff_id = data.get("tariff_id")
+    await state.clear()
+
+    user = await db.upsert_user(
+        session,
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
+    channel = (
+        await db.get_owner_channel(session, channel_id, user.id)
+        if isinstance(channel_id, int)
+        else None
+    )
+    tariff = (
+        await db.get_tariff_by_id(session, tariff_id, channel_id=channel.id)
+        if channel is not None and isinstance(tariff_id, int)
+        else None
+    )
+    if channel is None or tariff is None:
+        await message.answer("❌ Канал или тариф не найден.", reply_markup=main_menu_kb())
+        return
+
+    updated = await db.update_tariff(session, tariff, name=new_name)
+    await _show_tariff_card_message(
+        message,
+        session,
+        channel,
+        updated,
+        edit=False,
+        prefix_notice="✅ Название тарифа обновлено.",
+    )
+
+
+@router.message(EditTariffStates.waiting_for_name)
+async def process_edit_tariff_name_invalid(message: Message) -> None:
+    await message.answer(
+        "⚠️ Введите текстовое название тарифа.",
+        reply_markup=cancel_fsm_kb(),
+    )
+
+
+@router.callback_query(OwnerTariffCB.filter(F.action == "edit_price"))
+async def cb_start_edit_tariff_price(
+    callback: CallbackQuery,
+    callback_data: OwnerTariffCB,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
+    if channel is None:
+        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+        return
+
+    tariff = await db.get_tariff_by_id(
+        session,
+        callback_data.tariff_id,
+        channel_id=channel.id,
+    )
+    if tariff is None:
+        await safe_answer_callback(callback, "Тариф не найден.", show_alert=True)
+        return
+
+    await state.set_state(EditTariffStates.waiting_for_price)
+    await state.update_data(channel_id=channel.id, tariff_id=tariff.id)
+
+    text = (
+        f"⭐ <b>Редактирование цены тарифа «{escape_html(tariff.name)}»</b>\n\n"
+        f"Текущая цена: <b>{tariff.price_stars} ⭐</b>\n"
+        f"Введите новую стоимость в Telegram Stars — целое число от "
+        f"<b>{MIN_STARS_PRICE}</b> до <b>{MAX_STARS_PRICE}</b>:"
+    )
+    if isinstance(callback.message, Message):
+        await safe_edit_text(callback.message, text, reply_markup=cancel_fsm_kb())
+    await safe_answer_callback(callback)
+
+
+@router.message(EditTariffStates.waiting_for_price, F.text)
+async def process_edit_tariff_price(
+    message: Message,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    if message.from_user is None or message.text is None:
+        return
+
+    raw_price = message.text.strip()
+    try:
+        new_price = int(raw_price)
+    except ValueError:
+        new_price = -1
+
+    if not (MIN_STARS_PRICE <= new_price <= MAX_STARS_PRICE):
+        await message.answer(
+            "❌ Цена должна быть целым числом от "
+            f"<b>{MIN_STARS_PRICE}</b> до <b>{MAX_STARS_PRICE}</b> Telegram Stars.\n"
+            "Введите корректное число:",
+            reply_markup=cancel_fsm_kb(),
+        )
+        return
+
+    data = await state.get_data()
+    channel_id = data.get("channel_id")
+    tariff_id = data.get("tariff_id")
+    await state.clear()
+
+    user = await db.upsert_user(
+        session,
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
+    channel = (
+        await db.get_owner_channel(session, channel_id, user.id)
+        if isinstance(channel_id, int)
+        else None
+    )
+    tariff = (
+        await db.get_tariff_by_id(session, tariff_id, channel_id=channel.id)
+        if channel is not None and isinstance(tariff_id, int)
+        else None
+    )
+    if channel is None or tariff is None:
+        await message.answer("❌ Канал или тариф не найден.", reply_markup=main_menu_kb())
+        return
+
+    updated = await db.update_tariff(session, tariff, price_stars=new_price)
+    await _show_tariff_card_message(
+        message,
+        session,
+        channel,
+        updated,
+        edit=False,
+        prefix_notice=f"✅ Цена тарифа обновлена: <b>{updated.price_stars} ⭐</b>.",
+    )
+
+
+@router.message(EditTariffStates.waiting_for_price)
+async def process_edit_tariff_price_invalid(message: Message) -> None:
+    await message.answer(
+        "⚠️ Введите цену целым числом в Telegram Stars (например, <code>250</code>).",
+        reply_markup=cancel_fsm_kb(),
+    )
+
+
+@router.callback_query(OwnerTariffCB.filter(F.action == "delete"))
+async def cb_request_delete_tariff(
+    callback: CallbackQuery,
+    callback_data: OwnerTariffCB,
+    session: AsyncSession,
+) -> None:
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
+    if channel is None:
+        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+        return
+
+    tariff = await db.get_tariff_by_id(
+        session,
+        callback_data.tariff_id,
+        channel_id=channel.id,
+    )
+    if tariff is None:
+        await safe_answer_callback(callback, "Тариф не найден.", show_alert=True)
+        return
+
+    sub_count = await db.count_tariff_subscriptions(session, tariff.id)
+    pay_count = await db.count_tariff_payments(session, tariff.id)
+    if sub_count > 0 or pay_count > 0:
+        if isinstance(callback.message, Message):
+            await _show_tariff_card_message(
+                callback.message,
+                session,
+                channel,
+                tariff,
+                edit=True,
+            )
+        await safe_answer_callback(
+            callback,
+            "По этому тарифу уже есть подписки — удалить его нельзя. Вы можете только скрыть его.",
+            show_alert=True,
+        )
+        return
+
+    text = (
+        f"🗑 <b>Удаление тарифа «{escape_html(tariff.name)}»</b>\n\n"
+        f"Цена: <b>{tariff.price_stars} ⭐</b> · Срок: <b>{format_duration(tariff.duration_days)}</b>\n\n"
+        "Вы уверены, что хотите безвозвратно удалить этот тариф?"
+    )
+    if isinstance(callback.message, Message):
+        await safe_edit_text(
+            callback.message,
+            text,
+            reply_markup=tariff_delete_confirm_kb(channel.id, tariff.id),
+        )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(OwnerTariffCB.filter(F.action == "delete_confirm"))
+async def cb_confirm_delete_tariff(
+    callback: CallbackQuery,
+    callback_data: OwnerTariffCB,
+    bot: Bot,
+    session: AsyncSession,
+) -> None:
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
+    if channel is None:
+        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+        return
+
+    tariff = await db.get_tariff_by_id(
+        session,
+        callback_data.tariff_id,
+        channel_id=channel.id,
+    )
+    if tariff is None:
+        if isinstance(callback.message, Message):
+            await _show_channel_card_message(
+                callback.message,
+                session,
+                bot,
+                channel,
+                edit=True,
+            )
+        await safe_answer_callback(callback, "Тариф уже удалён.")
+        return
+
+    tariff_name = tariff.name
+    deleted = await db.delete_tariff(session, tariff)
+    if not deleted:
+        if isinstance(callback.message, Message):
+            await _show_tariff_card_message(
+                callback.message,
+                session,
+                channel,
+                tariff,
+                edit=True,
+            )
+        await safe_answer_callback(
+            callback,
+            "Нельзя удалить тариф: по нему уже появились подписки. Вы можете только скрыть его.",
+            show_alert=True,
+        )
+        return
+
+    if isinstance(callback.message, Message):
+        await _show_channel_card_message(
+            callback.message,
+            session,
+            bot,
+            channel,
+            edit=True,
+            prefix_notice=f"🗑 Тариф <b>{escape_html(tariff_name)}</b> удалён.",
+        )
+    await safe_answer_callback(callback, "Тариф удалён.")
+
+
+# ---------------------------------------------------------------------------
+# Active subscribers pagination (10 per page)
+# ---------------------------------------------------------------------------
+
+
+@router.callback_query(OwnerSubscribersCB.filter())
+async def cb_channel_subscribers(
+    callback: CallbackQuery,
+    callback_data: OwnerSubscribersCB,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    await state.clear()
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
+    if channel is None:
+        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+        return
+
+    subscriptions, total, current_page = await db.get_channel_active_subscribers_page(
+        session,
+        channel.id,
+        page=callback_data.page,
+        page_size=SUBSCRIBERS_PAGE_SIZE,
+    )
+    total_pages = max(1, (total + SUBSCRIBERS_PAGE_SIZE - 1) // SUBSCRIBERS_PAGE_SIZE)
+
+    if total == 0:
+        text = (
+            f"👥 <b>Активные подписчики канала «{escape_html(channel.title)}»</b>\n\n"
+            "Активных подписчиков пока нет."
+        )
+    else:
+        start_index = (current_page - 1) * SUBSCRIBERS_PAGE_SIZE + 1
+        lines = [
+            f"👥 <b>Активные подписчики канала «{escape_html(channel.title)}»</b>",
+            f"Всего активных: <b>{total}</b> · Стр. <b>{current_page}/{total_pages}</b>\n",
+        ]
+        for idx, sub in enumerate(subscriptions, start=start_index):
+            user_label = (
+                _format_user_label(sub.user)
+                if sub.user is not None
+                else f"Пользователь #{sub.user_id}"
+            )
+            tariff_name = (
+                escape_html(sub.tariff.name)
+                if sub.tariff is not None
+                else f"Тариф #{sub.tariff_id}"
+            )
+            expiry_label = (
+                "Навсегда"
+                if sub.expires_at is None
+                else f"до {format_datetime(sub.expires_at)}"
+            )
+            lines.append(
+                f"{idx}. <b>{user_label}</b>\n"
+                f"    💳 {tariff_name} · 📅 {expiry_label}"
+            )
+        text = "\n".join(lines)
+
+    if isinstance(callback.message, Message):
+        await safe_edit_text(
+            callback.message,
+            text,
+            reply_markup=channel_subscribers_kb(
+                channel.id,
+                page=current_page,
+                total_pages=total_pages,
+            ),
+        )
+    await safe_answer_callback(callback)
+
+
+# ---------------------------------------------------------------------------
+# Manual access grant (FSM): user -> tariff or days -> subscription + invite
+# ---------------------------------------------------------------------------
+
+
+async def _resolve_manual_grant_tariff(
+    session: AsyncSession,
+    *,
+    channel_id: int,
+    user_id: int,
+    duration_days: int,
+) -> Tariff:
+    tariffs = await db.get_channel_tariffs(session, channel_id, active_only=False)
+
+    active_match = next(
+        (item for item in tariffs if item.is_active and item.duration_days == duration_days),
+        None,
+    )
+    if active_match is not None:
+        return active_match
+
+    any_match = next((item for item in tariffs if item.duration_days == duration_days), None)
+    if any_match is not None:
+        return any_match
+
+    existing_sub = await db.get_active_subscription(
+        session,
+        user_id=user_id,
+        channel_id=channel_id,
+    )
+    if existing_sub is not None:
+        existing_tariff = await db.get_tariff_by_id(
+            session,
+            existing_sub.tariff_id,
+            channel_id=channel_id,
+        )
+        if existing_tariff is not None:
+            return existing_tariff
+
+    first_active = next((item for item in tariffs if item.is_active), None)
+    if first_active is not None:
+        return first_active
+
+    if tariffs:
+        return tariffs[0]
+
+    return await db.create_manual_tariff(
+        session,
+        channel_id=channel_id,
+        duration_days=duration_days,
+    )
+
+
+async def _complete_manual_access_grant(
+    message: Message,
+    *,
+    bot: Bot,
+    session: AsyncSession,
+    channel: Channel,
+    target_user: User,
+    tariff: Tariff | None = None,
+    duration_days: int | None = None,
+    edit: bool,
+) -> None:
+    if tariff is None:
+        effective_days = 0 if duration_days is None else duration_days
+        resolved_tariff = await _resolve_manual_grant_tariff(
+            session,
+            channel_id=channel.id,
+            user_id=target_user.id,
+            duration_days=effective_days,
+        )
+        duration_override: int | None = effective_days
+    else:
+        resolved_tariff = tariff
+        duration_override = None
+
+    subscription, is_extended = await db.create_or_extend_subscription(
+        session,
+        user_id=target_user.id,
+        channel_id=channel.id,
+        tariff=resolved_tariff,
+        duration_days_override=duration_override,
+    )
+
+    action_word = "продлена" if is_extended else "выдана"
+    expiry_short = (
+        "навсегда"
+        if subscription.expires_at is None
+        else f"до {format_datetime(subscription.expires_at)}"
+    )
+    expiry_line = (
+        "♾ <b>Срок доступа:</b> Навсегда"
+        if subscription.expires_at is None
+        else f"📅 <b>Доступ активен до:</b> {format_datetime(subscription.expires_at)}"
+    )
+
+    invite_url: str | None = None
+    try:
+        invite_link = await bot.create_chat_invite_link(
+            chat_id=channel.tg_channel_id,
+            member_limit=1,
+            name=f"Gift #{subscription.id}"[:32],
+        )
+        invite_url = invite_link.invite_link
+    except (TelegramForbiddenError, TelegramBadRequest, TelegramAPIError) as exc:
+        logger.error(
+            "Failed to create invite link for manual grant (channel=%s, sub=%s): %s",
+            channel.id,
+            subscription.id,
+            exc,
+        )
+
+    dm_sent = False
+    if invite_url is not None:
+        try:
+            await bot.send_message(
+                chat_id=target_user.telegram_id,
+                text=(
+                    f"🎁 <b>Вам выдан доступ к каналу «{escape_html(channel.title)}»!</b>\n\n"
+                    f"📌 Статус: подписка {action_word}\n"
+                    f"{expiry_line}\n\n"
+                    "👇 Нажмите кнопку ниже, чтобы перейти в канал. "
+                    "<i>Ссылка одноразовая и действует только для одного входа.</i>"
+                ),
+                reply_markup=invite_link_kb(invite_url),
+            )
+            dm_sent = True
+        except (TelegramForbiddenError, TelegramBadRequest, TelegramAPIError) as exc:
+            logger.warning(
+                "Could not deliver manual grant invite link to user=%s (sub=%s): %s",
+                target_user.telegram_id,
+                subscription.id,
+                exc,
+            )
+
+    user_label = _format_user_label(target_user)
+    notice_lines = [
+        f"✅ Доступ для <b>{user_label}</b> оформлен (подписка {action_word}, {expiry_short})."
+    ]
+    if dm_sent:
+        notice_lines.append(
+            "📩 Одноразовая invite-ссылка отправлена пользователю в личные сообщения."
+        )
+    elif invite_url is not None:
+        notice_lines.append(
+            "⚠️ Не удалось отправить ссылку в личку (пользователь не запускал бота "
+            "или заблокировал его).\n"
+            f"🔗 Одноразовая ссылка для ручной передачи:\n<code>{escape_html(invite_url)}</code>"
+        )
+    else:
+        notice_lines.append(
+            "⚠️ Не удалось создать одноразовую invite-ссылку — проверьте права "
+            "администратора бота в канале."
+        )
+
+    await _show_channel_card_message(
+        message,
+        session,
+        bot,
+        channel,
+        edit=edit,
+        prefix_notice="\n".join(notice_lines),
+    )
+
+
+@router.callback_query(OwnerChannelCB.filter(F.action == "grant_access"))
+async def cb_start_grant_access(
+    callback: CallbackQuery,
+    callback_data: OwnerChannelCB,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
+    if channel is None:
+        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+        return
+
+    await state.clear()
+    await state.set_state(GrantAccessStates.waiting_for_user)
+    await state.update_data(channel_id=channel.id)
+
+    text = (
+        f"🎁 <b>Выдача доступа к каналу «{escape_html(channel.title)}»</b>\n\n"
+        "Шаг 1 из 2. Введите <b>Telegram ID</b> (например, <code>123456789</code>) "
+        "или <b>@username</b> пользователя:"
+    )
+    if isinstance(callback.message, Message):
+        await safe_edit_text(callback.message, text, reply_markup=cancel_fsm_kb())
+    await safe_answer_callback(callback)
+
+
+@router.message(GrantAccessStates.waiting_for_user, F.text)
+async def process_grant_access_user(
+    message: Message,
+    bot: Bot,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    if message.from_user is None or message.text is None:
+        return
+
+    data = await state.get_data()
+    channel_id = data.get("channel_id")
+    owner = await db.upsert_user(
+        session,
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
+    channel = (
+        await db.get_owner_channel(session, channel_id, owner.id)
+        if isinstance(channel_id, int)
+        else None
+    )
+    if channel is None:
+        await state.clear()
+        await message.answer("❌ Канал не найден.", reply_markup=main_menu_kb())
+        return
+
+    raw_input = message.text.strip()
+    target_user: User | None = None
+
+    if raw_input.isdigit():
+        target_tg_id = int(raw_input)
+        if target_tg_id <= 0:
+            await message.answer(
+                "❌ Telegram ID должен быть положительным числом. Попробуйте снова:",
+                reply_markup=cancel_fsm_kb(),
+            )
+            return
+
+        target_user = await db.get_user_by_telegram_id(session, target_tg_id)
+        if target_user is None:
+            resolved_username: str | None = None
+            resolved_full_name = f"User {target_tg_id}"
+            try:
+                chat = await bot.get_chat(target_tg_id)
+                resolved_username = chat.username
+                name_parts = [part for part in (chat.first_name, chat.last_name) if part]
+                if name_parts:
+                    resolved_full_name = " ".join(name_parts)
+            except TelegramAPIError:
+                pass
+
+            target_user = await db.upsert_user(
+                session,
+                telegram_id=target_tg_id,
+                username=resolved_username,
+                full_name=resolved_full_name,
+            )
+    elif _USERNAME_RE.fullmatch(raw_input):
+        target_user = await db.get_user_by_username(session, raw_input)
+        if target_user is None:
+            await message.answer(
+                f"❌ Пользователь <b>{escape_html(raw_input)}</b> не найден в базе бота.\n\n"
+                "Попросите его сначала запустить бота командой <code>/start</code> "
+                "или введите его числовой <b>Telegram ID</b>:",
+                reply_markup=cancel_fsm_kb(),
+            )
+            return
+    else:
+        await message.answer(
+            "❌ Некорректный формат.\n"
+            "Введите числовой <b>Telegram ID</b> (например, <code>123456789</code>) "
+            "или <b>@username</b> (например, <code>@username</code>):",
+            reply_markup=cancel_fsm_kb(),
+        )
+        return
+
+    tariffs = await db.get_channel_tariffs(session, channel.id, active_only=False)
+    await state.update_data(target_user_id=target_user.id)
+    await state.set_state(GrantAccessStates.waiting_for_tariff_or_days)
+
+    await message.answer(
+        f"🎁 <b>Выдача доступа к каналу «{escape_html(channel.title)}»</b>\n"
+        f"👤 Пользователь: <b>{_format_user_label(target_user)}</b>\n\n"
+        "Шаг 2 из 2. Выберите <b>тариф</b> или <b>срок действия</b> ниже "
+        "(либо отправьте число дней сообщением, <code>0</code> — навсегда):",
+        reply_markup=grant_access_options_kb(channel.id, tariffs),
+    )
+
+
+@router.message(GrantAccessStates.waiting_for_user)
+async def process_grant_access_user_invalid(message: Message) -> None:
+    await message.answer(
+        "⚠️ Отправьте числовой <b>Telegram ID</b> или <b>@username</b> пользователя текстом.",
+        reply_markup=cancel_fsm_kb(),
+    )
+
+
+@router.callback_query(GrantAccessTariffCB.filter())
+async def cb_grant_access_by_tariff(
+    callback: CallbackQuery,
+    callback_data: GrantAccessTariffCB,
+    bot: Bot,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    current_state = await state.get_state()
+    data = await state.get_data()
+    channel_id = data.get("channel_id")
+    target_user_id = data.get("target_user_id")
+
+    if (
+        current_state != GrantAccessStates.waiting_for_tariff_or_days.state
+        or channel_id != callback_data.channel_id
+        or not isinstance(target_user_id, int)
+    ):
+        await safe_answer_callback(
+            callback,
+            "Сессия выдачи доступа устарела. Начните заново.",
+            show_alert=True,
+        )
+        return
+
+    owner = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    channel = await db.get_owner_channel(session, callback_data.channel_id, owner.id)
+    target_user = await db.get_user_by_id(session, target_user_id)
+    tariff = (
+        await db.get_tariff_by_id(
+            session,
+            callback_data.tariff_id,
+            channel_id=channel.id,
+        )
+        if channel is not None
+        else None
+    )
+
+    await state.clear()
+    if channel is None or target_user is None or tariff is None:
+        await safe_answer_callback(
+            callback,
+            "Не удалось найти канал, тариф или пользователя.",
+            show_alert=True,
+        )
+        return
+
+    if isinstance(callback.message, Message):
+        await _complete_manual_access_grant(
+            callback.message,
+            bot=bot,
+            session=session,
+            channel=channel,
+            target_user=target_user,
+            tariff=tariff,
+            edit=True,
+        )
+    await safe_answer_callback(callback, "Доступ выдан!")
+
+
+@router.callback_query(GrantAccessDaysCB.filter())
+async def cb_grant_access_by_days(
+    callback: CallbackQuery,
+    callback_data: GrantAccessDaysCB,
+    bot: Bot,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    current_state = await state.get_state()
+    data = await state.get_data()
+    channel_id = data.get("channel_id")
+    target_user_id = data.get("target_user_id")
+
+    if (
+        current_state != GrantAccessStates.waiting_for_tariff_or_days.state
+        or channel_id != callback_data.channel_id
+        or not isinstance(target_user_id, int)
+    ):
+        await safe_answer_callback(
+            callback,
+            "Сессия выдачи доступа устарела. Начните заново.",
+            show_alert=True,
+        )
+        return
+
+    if not (0 <= callback_data.days <= MAX_GRANT_DAYS):
+        await safe_answer_callback(callback, "Недопустимое количество дней.", show_alert=True)
+        return
+
+    owner = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    channel = await db.get_owner_channel(session, callback_data.channel_id, owner.id)
+    target_user = await db.get_user_by_id(session, target_user_id)
+
+    await state.clear()
+    if channel is None or target_user is None:
+        await safe_answer_callback(
+            callback,
+            "Не удалось найти канал или пользователя.",
+            show_alert=True,
+        )
+        return
+
+    if isinstance(callback.message, Message):
+        await _complete_manual_access_grant(
+            callback.message,
+            bot=bot,
+            session=session,
+            channel=channel,
+            target_user=target_user,
+            duration_days=callback_data.days,
+            edit=True,
+        )
+    await safe_answer_callback(callback, "Доступ выдан!")
+
+
+@router.callback_query(GrantAccessActionCB.filter(F.action == "custom_days"))
+async def cb_grant_access_custom_days(
+    callback: CallbackQuery,
+    callback_data: GrantAccessActionCB,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    current_state = await state.get_state()
+    data = await state.get_data()
+    channel_id = data.get("channel_id")
+    target_user_id = data.get("target_user_id")
+
+    if (
+        current_state != GrantAccessStates.waiting_for_tariff_or_days.state
+        or channel_id != callback_data.channel_id
+        or not isinstance(target_user_id, int)
+    ):
+        await safe_answer_callback(
+            callback,
+            "Сессия выдачи доступа устарела. Начните заново.",
+            show_alert=True,
+        )
+        return
+
+    target_user = await db.get_user_by_id(session, target_user_id)
+    if target_user is None:
+        await state.clear()
+        await safe_answer_callback(callback, "Пользователь не найден.", show_alert=True)
+        return
+
+    await state.set_state(GrantAccessStates.waiting_for_custom_days)
+    text = (
+        f"✏️ <b>Укажите срок доступа для {_format_user_label(target_user)}</b>\n\n"
+        f"Введите количество дней (целое число от <code>1</code> до <code>{MAX_GRANT_DAYS}</code>) "
+        "или <code>0</code> для бессрочного доступа:"
+    )
+    if isinstance(callback.message, Message):
+        await safe_edit_text(callback.message, text, reply_markup=cancel_fsm_kb())
+    await safe_answer_callback(callback)
+
+
+@router.message(
+    StateFilter(
+        GrantAccessStates.waiting_for_tariff_or_days,
+        GrantAccessStates.waiting_for_custom_days,
+    ),
+    F.text,
+)
+async def process_grant_access_days_text(
+    message: Message,
+    bot: Bot,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    if message.from_user is None or message.text is None:
+        return
+
+    raw_days = message.text.strip()
+    try:
+        days = int(raw_days)
+    except ValueError:
+        days = -1
+
+    if not (0 <= days <= MAX_GRANT_DAYS):
+        await message.answer(
+            "❌ Введите целое число дней от "
+            f"<b>1</b> до <b>{MAX_GRANT_DAYS}</b> или <code>0</code> для доступа навсегда:",
+            reply_markup=cancel_fsm_kb(),
+        )
+        return
+
+    data = await state.get_data()
+    channel_id = data.get("channel_id")
+    target_user_id = data.get("target_user_id")
+    await state.clear()
+
+    owner = await db.upsert_user(
+        session,
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
+    channel = (
+        await db.get_owner_channel(session, channel_id, owner.id)
+        if isinstance(channel_id, int)
+        else None
+    )
+    target_user = (
+        await db.get_user_by_id(session, target_user_id)
+        if isinstance(target_user_id, int)
+        else None
+    )
+
+    if channel is None or target_user is None:
+        await message.answer("❌ Канал или пользователь не найден.", reply_markup=main_menu_kb())
+        return
+
+    await _complete_manual_access_grant(
+        message,
+        bot=bot,
+        session=session,
+        channel=channel,
+        target_user=target_user,
+        duration_days=days,
+        edit=False,
+    )
+
+
+@router.message(
+    StateFilter(
+        GrantAccessStates.waiting_for_tariff_or_days,
+        GrantAccessStates.waiting_for_custom_days,
+    )
+)
+async def process_grant_access_days_invalid(message: Message) -> None:
+    await message.answer(
+        "⚠️ Выберите тариф/срок кнопкой выше или введите число дней текстом "
+        "(<code>0</code> — навсегда).",
+        reply_markup=cancel_fsm_kb(),
     )

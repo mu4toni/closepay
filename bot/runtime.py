@@ -35,7 +35,12 @@ class BotRuntime:
             token=settings.BOT_TOKEN,
             default=DefaultBotProperties(parse_mode=ParseMode.HTML),
         )
-        self.dp = Dispatcher(storage=PostgresFSMStorage(self.session_maker))
+        self.dp = Dispatcher(
+            storage=PostgresFSMStorage(self.session_maker),
+            settings=settings,
+            admin_ids=frozenset(settings.ADMIN_IDS),
+            session_maker=self.session_maker,
+        )
         self.dp.update.middleware(DbSessionMiddleware(self.session_maker))
         register_routers(self.dp)
 

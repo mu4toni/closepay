@@ -27,6 +27,13 @@ class SubscriptionStatus(StrEnum):
     EXPIRED = "expired"
 
 
+class PaymentStatus(StrEnum):
+    """Allowed payment lifecycle statuses."""
+
+    PAID = "paid"
+    REFUNDED = "refunded"
+
+
 class Base(AsyncAttrs, DeclarativeBase):
     """Base SQLAlchemy 2.0 declarative class."""
 
@@ -57,6 +64,11 @@ class User(Base):
     )
     subscriptions: Mapped[list[Subscription]] = relationship(
         "Subscription",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    payments: Mapped[list[Payment]] = relationship(
+        "Payment",
         back_populates="user",
         cascade="all, delete-orphan",
     )
@@ -94,6 +106,11 @@ class Channel(Base):
         back_populates="channel",
         cascade="all, delete-orphan",
     )
+    payments: Mapped[list[Payment]] = relationship(
+        "Payment",
+        back_populates="channel",
+        cascade="all, delete-orphan",
+    )
 
 
 class Tariff(Base):
@@ -114,6 +131,10 @@ class Tariff(Base):
     channel: Mapped[Channel] = relationship("Channel", back_populates="tariffs")
     subscriptions: Mapped[list[Subscription]] = relationship(
         "Subscription",
+        back_populates="tariff",
+    )
+    payments: Mapped[list[Payment]] = relationship(
+        "Payment",
         back_populates="tariff",
     )
 
@@ -156,6 +177,71 @@ class Subscription(Base):
     user: Mapped[User] = relationship("User", back_populates="subscriptions")
     channel: Mapped[Channel] = relationship("Channel", back_populates="subscriptions")
     tariff: Mapped[Tariff] = relationship("Tariff", back_populates="subscriptions")
+    payments: Mapped[list[Payment]] = relationship(
+        "Payment",
+        back_populates="subscription",
+    )
+
+
+class Payment(Base):
+    __tablename__ = "payments"
+    __table_args__ = (
+        Index("ix_payments_channel_status_created_at", "channel_id", "status", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    channel_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("channels.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    tariff_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("tariffs.id", ondelete="RESTRICT"),
+        index=True,
+        nullable=False,
+    )
+    subscription_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("subscriptions.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    amount_stars: Mapped[int] = mapped_column(Integer, nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="XTR", nullable=False)
+    telegram_payment_charge_id: Mapped[str] = mapped_column(
+        String(255),
+        unique=True,
+        index=True,
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(
+        String(16),
+        default=PaymentStatus.PAID.value,
+        index=True,
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    user: Mapped[User] = relationship("User", back_populates="payments")
+    channel: Mapped[Channel] = relationship("Channel", back_populates="payments")
+    tariff: Mapped[Tariff] = relationship("Tariff", back_populates="payments")
+    subscription: Mapped[Subscription | None] = relationship(
+        "Subscription",
+        back_populates="payments",
+    )
 
 
 class FSMState(Base):

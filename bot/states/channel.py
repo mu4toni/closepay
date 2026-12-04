@@ -19,3 +19,18 @@ class EditChannelStates(StatesGroup):
     """FSM states for editing channel description."""
 
     waiting_for_description = State()
+
+
+class EditTariffStates(StatesGroup):
+    """FSM states for editing an existing tariff's name or price."""
+
+    waiting_for_name = State()
+    waiting_for_price = State()
+
+
+class GrantAccessStates(StatesGroup):
+    """FSM states for manually granting channel access to a user."""
+
+    waiting_for_user = State()
+    waiting_for_tariff_or_days = State()
+    waiting_for_custom_days = State()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -12,6 +13,8 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.pool import NullPool
 
 from bot.database.models import Base
+
+logger = logging.getLogger(__name__)
 
 _ASYNCPG_VALID_SSL_MODES = {
     "disable",
@@ -39,6 +42,23 @@ def _normalize_postgres_url(database_url: str) -> tuple[str, dict[str, Any]]:
     connect_args: dict[str, Any] = {}
     if raw.startswith("postgresql+asyncpg://"):
         parsed = urlsplit(raw)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        try:
+            parsed_port = parsed.port
+        except ValueError:
+            effective_port = None
+        else:
+            effective_port = 5432 if parsed_port is None else parsed_port
+
+        if host.endswith(".supabase.co") and effective_port == 5432:
+            logger.warning(
+                "Supabase Direct Connection detected (%s:%d). Direct connections rely "
+                "on IPv6 and may be incompatible with Vercel Serverless; consider "
+                "switching to the Transaction Pooler (pooler.supabase.com:6543).",
+                host,
+                effective_port,
+            )
+
         if parsed.query:
             remaining_params: list[tuple[str, str]] = []
             for key, value in parse_qsl(parsed.query, keep_blank_values=True):

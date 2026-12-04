@@ -6,19 +6,27 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, LabeledPrice, Message, PreCheckoutQuery
+from aiogram.types import (
+    CallbackQuery,
+    ChatJoinRequest,
+    LabeledPrice,
+    Message,
+    PreCheckoutQuery,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.database import requests as db
-from bot.database.models import SubscriptionStatus
+from bot.database.models import SubscriptionStatus, Tariff
 from bot.keyboards import (
     BuyTariffCB,
     MenuCB,
     SubscriberChannelCB,
+    SubscriberInviteCB,
     back_to_main_kb,
     invite_link_kb,
     invoice_pay_kb,
     my_subscriptions_kb,
+    renew_subscription_kb,
     subscriber_tariffs_kb,
 )
 from bot.utils import (
@@ -27,6 +35,7 @@ from bot.utils import (
     format_duration,
     safe_answer_callback,
     safe_edit_text,
+    utcnow,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,27 +73,72 @@ async def _build_paywall_view(
     *,
     channel_id: int,
     user_id: int,
-) -> tuple[str, list] | tuple[str, None]:
+) -> tuple[str, list[Tariff] | None, bool]:
     channel = await db.get_channel_by_id(session, channel_id)
-    if channel is None or not channel.is_active:
+    if channel is None:
         return (
             "❌ Канал не найден или временно приостановил приём новых подписчиков.",
             None,
-        )
-
-    tariffs = await db.get_channel_tariffs(session, channel.id, active_only=True)
-    if not tariffs:
-        return (
-            f"📢 <b>{escape_html(channel.title)}</b>\n\n"
-            "К сожалению, для этого канала пока нет активных тарифов.",
-            None,
+            False,
         )
 
     active_sub = await db.get_active_subscription(
         session,
         user_id=user_id,
         channel_id=channel.id,
+        only_non_expired=True,
     )
+    has_active = active_sub is not None
+
+    if not channel.is_active:
+        if active_sub is not None:
+            expiry_info = (
+                "✨ <i>У вас действует бессрочная подписка на этот канал.</i>"
+                if active_sub.expires_at is None
+                else (
+                    "⏳ <i>Ваша текущая подписка активна до "
+                    f"<b>{format_datetime(active_sub.expires_at)}</b>.</i>"
+                )
+            )
+            return (
+                f"📢 <b>{escape_html(channel.title)}</b>\n\n"
+                f"{expiry_info}\n\n"
+                "Приём новых оплат временно приостановлен, но вы можете получить "
+                "одноразовую ссылку для входа в канал:",
+                [],
+                True,
+            )
+        return (
+            "❌ Канал не найден или временно приостановил приём новых подписчиков.",
+            None,
+            False,
+        )
+
+    tariffs = await db.get_channel_tariffs(session, channel.id, active_only=True)
+    if not tariffs:
+        if active_sub is not None:
+            expiry_info = (
+                "✨ <i>У вас действует бессрочная подписка на этот канал.</i>"
+                if active_sub.expires_at is None
+                else (
+                    "⏳ <i>Ваша текущая подписка активна до "
+                    f"<b>{format_datetime(active_sub.expires_at)}</b>.</i>"
+                )
+            )
+            return (
+                f"📢 <b>{escape_html(channel.title)}</b>\n\n"
+                f"{expiry_info}\n\n"
+                "Активных тарифов для продления сейчас нет, но вы можете получить "
+                "одноразовую ссылку для входа в канал:",
+                [],
+                True,
+            )
+        return (
+            f"📢 <b>{escape_html(channel.title)}</b>\n\n"
+            "К сожалению, для этого канала пока нет активных тарифов.",
+            None,
+            False,
+        )
 
     parts = [f"📢 <b>{escape_html(channel.title)}</b>"]
     if channel.description:
@@ -99,9 +153,14 @@ async def _build_paywall_view(
                 f"<b>{format_datetime(active_sub.expires_at)}</b>. "
                 "При оплате новый срок прибавится к текущему.</i>"
             )
+        parts.append(
+            "Вы можете получить новую ссылку для входа без повторной оплаты или "
+            "выбрать тариф для продления через <b>Telegram Stars (⭐)</b>:"
+        )
+    else:
+        parts.append("Выберите тариф для оплаты через <b>Telegram Stars (⭐)</b>:")
 
-    parts.append("Выберите тариф для оплаты через <b>Telegram Stars (⭐)</b>:")
-    return "\n\n".join(parts), tariffs
+    return "\n\n".join(parts), tariffs, has_active
 
 
 # ---------------------------------------------------------------------------
@@ -135,7 +194,7 @@ async def cmd_start_deeplink(
         )
         return
 
-    text, tariffs = await _build_paywall_view(
+    text, tariffs, has_active = await _build_paywall_view(
         session,
         channel_id=channel_id,
         user_id=user.id,
@@ -146,7 +205,11 @@ async def cmd_start_deeplink(
 
     await message.answer(
         text,
-        reply_markup=subscriber_tariffs_kb(channel_id, tariffs),
+        reply_markup=subscriber_tariffs_kb(
+            channel_id,
+            tariffs,
+            has_active_subscription=has_active,
+        ),
     )
 
 
@@ -165,13 +228,17 @@ async def cb_open_channel_paywall(
         full_name=callback.from_user.full_name,
     )
 
-    text, tariffs = await _build_paywall_view(
+    text, tariffs, has_active = await _build_paywall_view(
         session,
         channel_id=callback_data.channel_id,
         user_id=user.id,
     )
     markup = (
-        subscriber_tariffs_kb(callback_data.channel_id, tariffs)
+        subscriber_tariffs_kb(
+            callback_data.channel_id,
+            tariffs,
+            has_active_subscription=has_active,
+        )
         if tariffs is not None
         else back_to_main_kb()
     )
@@ -180,6 +247,80 @@ async def cb_open_channel_paywall(
         # Invoice messages cannot be edited into text; safe_edit_text handles fallback cleanly.
         await safe_edit_text(callback.message, text, reply_markup=markup)
     await safe_answer_callback(callback)
+
+
+@router.callback_query(SubscriberInviteCB.filter())
+async def cb_get_subscriber_invite_link(
+    callback: CallbackQuery,
+    callback_data: SubscriberInviteCB,
+    bot: Bot,
+    session: AsyncSession,
+) -> None:
+    """Issue a fresh single-use invite link for a user with an active subscription."""
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    channel = await db.get_channel_by_id(session, callback_data.channel_id)
+    if channel is None:
+        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+        return
+
+    active_sub = await db.get_active_subscription(
+        session,
+        user_id=user.id,
+        channel_id=channel.id,
+        only_non_expired=True,
+    )
+    if active_sub is None:
+        await safe_answer_callback(
+            callback,
+            "У вас нет действующей подписки на этот канал. Оформите или продлите доступ.",
+            show_alert=True,
+        )
+        return
+
+    try:
+        invite_link = await bot.create_chat_invite_link(
+            chat_id=channel.tg_channel_id,
+            member_limit=1,
+            name=f"Rejoin #{active_sub.id}"[:32],
+        )
+    except (TelegramForbiddenError, TelegramBadRequest, TelegramAPIError) as exc:
+        logger.error(
+            "Failed to create re-entry invite link (channel=%s, sub=%s, user=%s): %s",
+            channel.id,
+            active_sub.id,
+            callback.from_user.id,
+            exc,
+        )
+        await safe_answer_callback(
+            callback,
+            "Не удалось создать ссылку для входа. Проверьте позже или свяжитесь с владельцем канала.",
+            show_alert=True,
+        )
+        return
+
+    expiry_line = (
+        "♾ <b>Срок доступа:</b> Навсегда"
+        if active_sub.expires_at is None
+        else f"📅 <b>Подписка активна до:</b> {format_datetime(active_sub.expires_at)}"
+    )
+    text = (
+        f"🔗 <b>Ссылка для входа в канал «{escape_html(channel.title)}»</b>\n\n"
+        f"{expiry_line}\n\n"
+        "👇 Нажмите кнопку ниже, чтобы вернуться в канал. "
+        "<i>Ссылка одноразовая и действует только для одного входа.</i>"
+    )
+    if isinstance(callback.message, Message):
+        await safe_edit_text(
+            callback.message,
+            text,
+            reply_markup=invite_link_kb(invite_link.invite_link),
+        )
+    await safe_answer_callback(callback, "Одноразовая ссылка создана!")
 
 
 @router.callback_query(MenuCB.filter(F.action == "my_subscriptions"))
@@ -196,6 +337,7 @@ async def cb_my_subscriptions(
         full_name=callback.from_user.full_name,
     )
     subscriptions = await db.get_user_subscriptions(session, user.id)
+    now = utcnow()
 
     if not subscriptions:
         text = (
@@ -217,9 +359,16 @@ async def cb_my_subscriptions(
                 if sub.tariff is not None
                 else "Тариф"
             )
-            if sub.status == SubscriptionStatus.ACTIVE.value:
+            is_active = sub.status == SubscriptionStatus.ACTIVE.value and (
+                sub.expires_at is None or sub.expires_at > now
+            )
+            if is_active:
                 badge = "🟢 Активна"
-                expiry_info = f"до {format_datetime(sub.expires_at)}"
+                expiry_info = (
+                    "Навсегда"
+                    if sub.expires_at is None
+                    else f"до {format_datetime(sub.expires_at)}"
+                )
             else:
                 badge = "🔴 Истекла"
                 expiry_info = format_datetime(sub.expires_at)
@@ -228,7 +377,10 @@ async def cb_my_subscriptions(
                 f"• <b>{channel_title}</b>\n"
                 f"  {badge} · {tariff_name} ({expiry_info})"
             )
-        lines.append("\nНажмите на канал ниже, чтобы продлить или оформить подписку снова:")
+        lines.append(
+            "\nНажмите на канал ниже, чтобы получить ссылку для входа, продлить "
+            "или оформить подписку снова:"
+        )
         text = "\n".join(lines)
 
     if isinstance(callback.message, Message):
@@ -365,6 +517,18 @@ async def process_successful_payment(
         return
 
     payment = message.successful_payment
+    charge_id = payment.telegram_payment_charge_id
+
+    existing_payment = await db.get_payment_by_charge_id(session, charge_id)
+    if existing_payment is not None:
+        logger.info(
+            "Ignoring duplicate successful_payment webhook (charge_id=%s, payment_id=%s, user=%s)",
+            charge_id,
+            existing_payment.id,
+            message.from_user.id,
+        )
+        return
+
     parsed = _parse_invoice_payload(payment.invoice_payload)
     if parsed is None:
         logger.error(
@@ -411,6 +575,17 @@ async def process_successful_payment(
         tariff=tariff,
     )
 
+    await db.create_payment(
+        session,
+        user_id=user.id,
+        channel_id=channel.id,
+        tariff_id=tariff.id,
+        subscription_id=subscription.id,
+        amount_stars=payment.total_amount,
+        currency=payment.currency or "XTR",
+        telegram_payment_charge_id=charge_id,
+    )
+
     action_word = "продлена" if is_extended else "оформлена"
     expiry_line = (
         "♾ <b>Срок доступа:</b> Навсегда"
@@ -454,3 +629,98 @@ async def process_successful_payment(
         "<i>Ссылка одноразовая и действует только для одного входа.</i>",
         reply_markup=invite_link_kb(invite_link.invite_link),
     )
+
+
+# ---------------------------------------------------------------------------
+# Channel Join Request access control
+# ---------------------------------------------------------------------------
+
+
+@router.chat_join_request()
+async def process_chat_join_request(
+    join_request: ChatJoinRequest,
+    bot: Bot,
+    session: AsyncSession,
+) -> None:
+    """Approve join requests only for users with a valid active subscription."""
+    channel = await db.get_channel_by_tg_id(session, join_request.chat.id)
+    if channel is None:
+        logger.debug(
+            "Ignoring chat_join_request for unmanaged chat=%s from user=%s",
+            join_request.chat.id,
+            join_request.from_user.id,
+        )
+        return
+
+    user = await db.get_user_by_telegram_id(session, join_request.from_user.id)
+    active_sub = (
+        await db.get_active_subscription(
+            session,
+            user_id=user.id,
+            channel_id=channel.id,
+            only_non_expired=True,
+        )
+        if user is not None
+        else None
+    )
+
+    if active_sub is not None:
+        try:
+            await bot.approve_chat_join_request(
+                chat_id=join_request.chat.id,
+                user_id=join_request.from_user.id,
+            )
+            logger.info(
+                "Approved chat_join_request for user=%s in channel=%s (sub=%s)",
+                join_request.from_user.id,
+                channel.id,
+                active_sub.id,
+            )
+        except (TelegramForbiddenError, TelegramBadRequest, TelegramAPIError) as exc:
+            logger.error(
+                "Failed to approve chat_join_request for user=%s in channel=%s: %s",
+                join_request.from_user.id,
+                channel.id,
+                exc,
+            )
+        return
+
+    try:
+        await bot.decline_chat_join_request(
+            chat_id=join_request.chat.id,
+            user_id=join_request.from_user.id,
+        )
+        logger.info(
+            "Declined chat_join_request for user=%s in channel=%s (no active subscription)",
+            join_request.from_user.id,
+            channel.id,
+        )
+    except (TelegramForbiddenError, TelegramBadRequest, TelegramAPIError) as exc:
+        logger.warning(
+            "Failed to decline chat_join_request for user=%s in channel=%s: %s",
+            join_request.from_user.id,
+            channel.id,
+            exc,
+        )
+
+    try:
+        await bot.send_message(
+            chat_id=join_request.user_chat_id,
+            text=(
+                f"🔒 <b>Доступ в канал «{escape_html(channel.title)}» — по подписке</b>\n\n"
+                "Ваша заявка на вступление отклонена, так как у вас нет действующей подписки.\n"
+                "Нажмите кнопку ниже, чтобы выбрать тариф и оплатить доступ через "
+                "<b>Telegram Stars (⭐)</b>:"
+            ),
+            reply_markup=renew_subscription_kb(
+                channel.id,
+                button_text="⭐ Оплатить доступ",
+            ),
+        )
+    except (TelegramForbiddenError, TelegramBadRequest, TelegramAPIError) as exc:
+        logger.warning(
+            "Could not send payment link to user=%s after declining join request for channel=%s: %s",
+            join_request.from_user.id,
+            channel.id,
+            exc,
+        )

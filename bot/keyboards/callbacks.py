@@ -34,8 +34,48 @@ class SubscriberChannelCB(CallbackData, prefix="sch"):
     channel_id: int
 
 
+class SubscriberInviteCB(CallbackData, prefix="sinv"):
+    """Generate a fresh single-use invite link for an active subscriber."""
+
+    channel_id: int
+
+
 class BuyTariffCB(CallbackData, prefix="buy"):
     """Trigger Telegram Stars invoice for a specific tariff."""
 
     channel_id: int
     tariff_id: int
+
+
+class OwnerSubscribersCB(CallbackData, prefix="osub"):
+    """Paginated active subscribers list for a channel owner."""
+
+    channel_id: int
+    page: int = 1
+
+
+class GrantAccessTariffCB(CallbackData, prefix="gatf"):
+    """Select an existing tariff when manually granting access."""
+
+    channel_id: int
+    tariff_id: int
+
+
+class GrantAccessDaysCB(CallbackData, prefix="gady"):
+    """Select preset duration in days (0 = lifetime) when manually granting access."""
+
+    channel_id: int
+    days: int
+
+
+class GrantAccessActionCB(CallbackData, prefix="gact"):
+    """Auxiliary actions in manual access grant FSM (e.g., custom days input)."""
+
+    action: str
+    channel_id: int
+
+
+class SuperAdminCB(CallbackData, prefix="sadm"):
+    """Actions in the platform super-admin (/admin) dashboard."""
+
+    action: str
