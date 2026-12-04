@@ -112,16 +112,30 @@ def _main_menu_text(full_name: str) -> str:
     )
 
 
+async def _get_cached_bot_username(bot: Bot, bot_username: str | None = None) -> str:
+    """Return cached bot username via BotRuntime, falling back to bot.me()."""
+    if bot_username:
+        return bot_username
+    from bot.runtime import get_runtime
+
+    try:
+        return await get_runtime().get_bot_username()
+    except Exception:
+        bot_info = await bot.me()
+        return bot_info.username or ""
+
+
 async def _render_channel_card(
     session: AsyncSession,
     bot: Bot,
     channel: Channel,
+    *,
+    bot_username: str | None = None,
 ) -> tuple[str, list]:
     tariffs = await db.get_channel_tariffs(session, channel.id, active_only=False)
     active_subscribers = await db.count_active_subscribers(session, channel.id)
-    bot_info = await bot.me()
-    bot_username = bot_info.username or ""
-    deeplink = build_channel_deeplink(bot_username, channel.id)
+    resolved_username = await _get_cached_bot_username(bot, bot_username)
+    deeplink = build_channel_deeplink(resolved_username, channel.id)
 
     status_text = "🟢 Активен" if channel.is_active else "⏸ Приостановлен"
     description_text = (
@@ -403,14 +417,15 @@ async def cb_start_connect_channel(
     callback: CallbackQuery,
     bot: Bot,
     state: FSMContext,
+    bot_username: str | None = None,
 ) -> None:
-    bot_info = await bot.me()
-    bot_username = f"@{bot_info.username}" if bot_info.username else "этого бота"
+    resolved_username = await _get_cached_bot_username(bot, bot_username)
+    bot_mention = f"@{resolved_username}" if resolved_username else "этого бота"
 
     await state.set_state(ConnectChannelStates.waiting_for_channel)
     text = (
         "➕ <b>Подключение закрытого канала или чата</b>\n\n"
-        f"1. Добавьте <b>{escape_html(bot_username)}</b> в ваш канал/чат как администратора.\n"
+        f"1. Добавьте <b>{escape_html(bot_mention)}</b> в ваш канал/чат как администратора.\n"
         "2. Выдайте боту права:\n"
         "   • <b>Приглашение пользователей</b> (<code>can_invite_users</code>)\n"
         "   • <b>Удаление / блокировка пользователей</b> (<code>can_restrict_members</code>)\n"

@@ -35,17 +35,33 @@ class BotRuntime:
             token=settings.BOT_TOKEN,
             default=DefaultBotProperties(parse_mode=ParseMode.HTML),
         )
+        self.bot_username: str | None = None
+        self._bot_username_lock = asyncio.Lock()
+
         self.dp = Dispatcher(
             storage=PostgresFSMStorage(self.session_maker),
         )
         self.dp["settings"] = settings
         self.dp["admin_ids"] = frozenset(settings.ADMIN_IDS)
         self.dp["session_maker"] = self.session_maker
+        self.dp["bot_username"] = self.bot_username
         self.dp.update.middleware(DbSessionMiddleware(self.session_maker))
         register_routers(self.dp)
 
         self._db_initialized = False
         self._init_lock = asyncio.Lock()
+
+    async def get_bot_username(self) -> str:
+        """Fetch and cache the bot username once per warm Serverless process."""
+        if self.bot_username is not None:
+            return self.bot_username
+        async with self._bot_username_lock:
+            if self.bot_username is not None:
+                return self.bot_username
+            bot_info = await self.bot.me()
+            self.bot_username = bot_info.username or ""
+            self.dp["bot_username"] = self.bot_username
+            return self.bot_username
 
     async def ensure_db_initialized(self) -> None:
         """Create tables once per warm Serverless instance (idempotent)."""
@@ -63,6 +79,7 @@ class BotRuntime:
         await self.bot.session.close()
         await close_db(self.engine)
         self._db_initialized = False
+        self.bot_username = None
 
 
 _runtime: BotRuntime | None = None

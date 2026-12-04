@@ -118,7 +118,8 @@ def _extract_bearer_token(authorization: str | None) -> str | None:
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     try:
         runtime = get_runtime()
-        await runtime.ensure_db_initialized()
+        if runtime.settings.AUTO_INIT_DB:
+            await runtime.ensure_db_initialized()
     except Exception as exc:
         # Log and allow worker startup; endpoints will retry initialization on request.
         logger.warning(
@@ -215,7 +216,8 @@ async def telegram_webhook(
             detail="Invalid Telegram update payload.",
         ) from exc
 
-    await runtime.ensure_db_initialized()
+    if runtime.settings.AUTO_INIT_DB:
+        await runtime.ensure_db_initialized()
 
     try:
         await runtime.dp.feed_update(bot=runtime.bot, update=update)
@@ -252,7 +254,8 @@ async def sbp_payment_webhook(request: Request) -> dict[str, Any]:
             detail="Invalid SBP webhook signature or payload.",
         ) from exc
 
-    await runtime.ensure_db_initialized()
+    if runtime.settings.AUTO_INIT_DB:
+        await runtime.ensure_db_initialized()
 
     async with runtime.session_maker() as session:
         payment = await db.get_payment_by_external_id(session, event.external_id)
@@ -305,7 +308,8 @@ async def cron_check_subscriptions(
             detail="Unauthorized cron invocation.",
         )
 
-    await runtime.ensure_db_initialized()
+    if runtime.settings.AUTO_INIT_DB:
+        await runtime.ensure_db_initialized()
 
     result = await check_subscriptions(
         bot=runtime.bot,

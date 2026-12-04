@@ -26,6 +26,10 @@ class Settings(BaseSettings):
         min_length=10,
         description="Cloud PostgreSQL connection URL (postgresql+asyncpg://...)",
     )
+    AUTO_INIT_DB: bool = Field(
+        default=False,
+        description="Run DDL create_all automatically on startup/webhook requests",
+    )
     ADMIN_IDS: Annotated[list[int], NoDecode] = Field(
         default_factory=list,
         description="List of platform super-admin Telegram user IDs",

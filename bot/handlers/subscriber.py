@@ -533,10 +533,16 @@ async def _start_sbp_payment(
         provider = get_sbp_provider(settings)
         return_url = settings.SBP_RETURN_URL
         if not return_url:
-            bot_info = await bot.me()
+            from bot.runtime import get_runtime
+
+            try:
+                bot_username = await get_runtime().get_bot_username()
+            except Exception:
+                bot_info = await bot.me()
+                bot_username = bot_info.username or ""
             return_url = (
-                f"https://t.me/{bot_info.username}"
-                if bot_info.username
+                f"https://t.me/{bot_username}"
+                if bot_username
                 else settings.WEBHOOK_URL
             )
         description = f"Подписка на канал «{channel.title}» — {tariff.name}"
