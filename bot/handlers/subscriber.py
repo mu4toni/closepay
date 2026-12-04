@@ -17,7 +17,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.config import Settings
 from bot.database import requests as db
-from bot.database.models import Channel, PaymentProvider, PaymentStatus, SubscriptionStatus, Tariff
+from bot.database.models import (
+    Channel,
+    PaymentProvider,
+    PaymentScope,
+    PaymentStatus,
+    SubscriptionStatus,
+    Tariff,
+)
 from bot.keyboards import (
     BuyTariffCB,
     CatalogPageCB,
@@ -36,8 +43,15 @@ from bot.keyboards import (
     sbp_payment_kb,
     subscriber_tariffs_kb,
 )
-from bot.services import SBPProviderError, fulfill_paid_subscription, get_sbp_provider
+from bot.services import (
+    SBPProviderError,
+    YooKassaClient,
+    build_channel_yookassa_client,
+    fulfill_paid_subscription,
+    get_sbp_provider,
+)
 from bot.utils import (
+    CryptoError,
     escape_html,
     format_datetime,
     format_duration,
@@ -78,8 +92,13 @@ def _parse_channel_deeplink(args: str | None) -> int | None:
     return int(raw_id)
 
 
-def _is_sbp_enabled(settings: Settings | None) -> bool:
-    return bool(settings is not None and settings.SBP_ENABLED)
+def _is_channel_sbp_enabled(channel: Channel, settings: Settings | None) -> bool:
+    """Return True only when the channel has its own YooKassa credentials and ENCRYPTION_KEY is set."""
+    return bool(
+        channel.has_yookassa
+        and settings is not None
+        and settings.ENCRYPTION_KEY
+    )
 
 
 async def _build_paywall_view(
@@ -87,16 +106,18 @@ async def _build_paywall_view(
     *,
     channel_id: int,
     user_id: int,
-    sbp_enabled: bool = False,
-) -> tuple[str, list[Tariff] | None, bool]:
+    settings: Settings | None = None,
+) -> tuple[str, list[Tariff] | None, bool, bool]:
     channel = await db.get_channel_by_id(session, channel_id)
     if channel is None:
         return (
             "❌ Канал не найден или временно приостановил приём новых подписчиков.",
             None,
             False,
+            False,
         )
 
+    sbp_enabled = _is_channel_sbp_enabled(channel, settings)
     active_sub = await db.get_active_subscription(
         session,
         user_id=user_id,
@@ -122,10 +143,12 @@ async def _build_paywall_view(
                 "одноразовую ссылку для входа в канал:",
                 [],
                 True,
+                sbp_enabled,
             )
         return (
             "❌ Канал не найден или временно приостановил приём новых подписчиков.",
             None,
+            False,
             False,
         )
 
@@ -147,11 +170,13 @@ async def _build_paywall_view(
                 "одноразовую ссылку для входа в канал:",
                 [],
                 True,
+                sbp_enabled,
             )
         return (
             f"📢 <b>{escape_html(channel.title)}</b>\n\n"
             "К сожалению, для этого канала пока нет активных тарифов.",
             None,
+            False,
             False,
         )
 
@@ -186,7 +211,7 @@ async def _build_paywall_view(
         else:
             parts.append("Выберите тариф для оплаты через <b>Telegram Stars (⭐)</b>:")
 
-    return "\n\n".join(parts), tariffs, has_active
+    return "\n\n".join(parts), tariffs, has_active, sbp_enabled
 
 
 # ---------------------------------------------------------------------------
@@ -221,12 +246,11 @@ async def cmd_start_deeplink(
         )
         return
 
-    sbp_enabled = _is_sbp_enabled(settings)
-    text, tariffs, has_active = await _build_paywall_view(
+    text, tariffs, has_active, sbp_enabled = await _build_paywall_view(
         session,
         channel_id=channel_id,
         user_id=user.id,
-        sbp_enabled=sbp_enabled,
+        settings=settings,
     )
     if tariffs is None:
         await message.answer(text, reply_markup=back_to_main_kb())
@@ -259,12 +283,11 @@ async def cb_open_channel_paywall(
         full_name=callback.from_user.full_name,
     )
 
-    sbp_enabled = _is_sbp_enabled(settings)
-    text, tariffs, has_active = await _build_paywall_view(
+    text, tariffs, has_active, sbp_enabled = await _build_paywall_view(
         session,
         channel_id=callback_data.channel_id,
         user_id=user.id,
-        sbp_enabled=sbp_enabled,
+        settings=settings,
     )
     markup = (
         subscriber_tariffs_kb(
@@ -378,8 +401,6 @@ async def _show_catalog_page(
         if total > 0
         else []
     )
-    sbp_enabled = _is_sbp_enabled(settings)
-
     if total == 0:
         text = (
             "🛍 <b>Каталог каналов</b>\n\n"
@@ -393,7 +414,7 @@ async def _show_catalog_page(
         for idx, ch in enumerate(channels, start=offset + 1):
             active_tariffs = [t for t in ch.tariffs if t.is_active]
             price_hints: list[str] = []
-            if sbp_enabled:
+            if _is_channel_sbp_enabled(ch, settings):
                 rub_prices = [t.price_rub for t in active_tariffs if (t.price_rub or 0) > 0]
                 if rub_prices:
                     price_hints.append(f"от {min(rub_prices)} ₽")
@@ -549,7 +570,7 @@ async def _send_stars_invoice(
         )
         return
 
-    duration_label = format_duration(tariff.duration_days)
+    duration_label = format_duration(tariff.effective_duration_minutes)
     invoice_title = f"Доступ: {channel.title}"[:32]
     invoice_description = (
         f"Тариф «{tariff.name}» ({duration_label}) для доступа к закрытому каналу «{channel.title}»."
@@ -598,10 +619,10 @@ async def _start_sbp_payment(
     tariff: Tariff,
     settings: Settings | None,
 ) -> None:
-    if not _is_sbp_enabled(settings) or settings is None:
+    if not _is_channel_sbp_enabled(channel, settings) or settings is None:
         await safe_answer_callback(
             callback,
-            "Оплата по СБП сейчас отключена.",
+            "Оплата по СБП для этого канала не настроена.",
             show_alert=True,
         )
         return
@@ -615,6 +636,21 @@ async def _start_sbp_payment(
         )
         return
 
+    try:
+        yk_client = build_channel_yookassa_client(channel, settings)
+    except (SBPProviderError, CryptoError) as exc:
+        logger.error(
+            "Failed to initialize channel YooKassa client (channel=%s): %s",
+            channel.id,
+            exc,
+        )
+        await safe_answer_callback(
+            callback,
+            "Оплата по СБП для этого канала временно недоступна. Попробуйте Telegram Stars.",
+            show_alert=True,
+        )
+        return
+
     user = await db.upsert_user(
         session,
         telegram_id=callback.from_user.id,
@@ -622,20 +658,19 @@ async def _start_sbp_payment(
         full_name=callback.from_user.full_name,
     )
 
-    provider_name = settings.SBP_PROVIDER.strip().lower()
     db_payment = await db.create_payment(
         session,
         user_id=user.id,
+        payment_scope=PaymentScope.CHANNEL.value,
         channel_id=channel.id,
         tariff_id=tariff.id,
         amount=rub_price,
-        provider=provider_name,
+        provider="yookassa",
         currency="RUB",
         status=PaymentStatus.PENDING.value,
     )
 
     try:
-        provider = get_sbp_provider(settings)
         return_url = settings.SBP_RETURN_URL
         if not return_url:
             from bot.runtime import get_runtime
@@ -651,15 +686,21 @@ async def _start_sbp_payment(
                 else settings.WEBHOOK_URL
             )
         description = f"Подписка на канал «{channel.title}» — {tariff.name}"
-        created = await provider.create_payment(
-            order_id=db_payment.id,
+        external_id, payment_url = await yk_client.create_sbp_payment(
             amount_rub=rub_price,
             description=description,
             return_url=return_url,
+            metadata={
+                "order_id": db_payment.id,
+                "scope": PaymentScope.CHANNEL.value,
+                "channel_id": channel.id,
+                "tariff_id": tariff.id,
+                "user_id": user.id,
+            },
         )
     except (SBPProviderError, Exception) as exc:
         logger.error(
-            "Failed to create SBP payment (payment_id=%s, channel=%s, tariff=%s): %s",
+            "Failed to create channel YooKassa SBP payment (payment_id=%s, channel=%s, tariff=%s): %s",
             db_payment.id,
             channel.id,
             tariff.id,
@@ -680,12 +721,12 @@ async def _start_sbp_payment(
     await db.update_payment_external_details(
         session,
         db_payment,
-        external_payment_id=created.external_id,
-        payment_url=created.payment_url,
-        status=created.status,
+        external_payment_id=external_id,
+        payment_url=payment_url,
+        status=PaymentStatus.PENDING.value,
     )
 
-    duration_label = format_duration(tariff.duration_days)
+    duration_label = format_duration(tariff.effective_duration_minutes)
     text = (
         f"📱 <b>Оплата по СБП</b>\n\n"
         f"📢 Канал: <b>{escape_html(channel.title)}</b>\n"
@@ -698,7 +739,7 @@ async def _start_sbp_payment(
         await safe_edit_text(
             callback.message,
             text,
-            reply_markup=sbp_payment_kb(created.payment_url, db_payment.id, channel.id),
+            reply_markup=sbp_payment_kb(payment_url, db_payment.id, channel.id),
         )
     await safe_answer_callback(callback)
 
@@ -733,11 +774,11 @@ async def cb_buy_tariff(
         )
         return
 
-    sbp_available = _is_sbp_enabled(settings) and (tariff.price_rub or 0) > 0
+    sbp_available = _is_channel_sbp_enabled(channel, settings) and (tariff.price_rub or 0) > 0
     stars_available = (tariff.price_stars or 0) > 0
 
     if sbp_available and stars_available:
-        duration_label = format_duration(tariff.duration_days)
+        duration_label = format_duration(tariff.effective_duration_minutes)
         prices = format_tariff_prices(tariff.price_stars, tariff.price_rub)
         text = (
             f"💳 <b>Выберите способ оплаты</b>\n\n"
@@ -849,7 +890,11 @@ async def cb_check_sbp_payment(
         full_name=callback.from_user.full_name,
     )
     payment = await db.get_payment_by_id(session, callback_data.payment_id)
-    if payment is None or payment.user_id != user.id:
+    if (
+        payment is None
+        or payment.user_id != user.id
+        or payment.payment_scope != PaymentScope.CHANNEL.value
+    ):
         await safe_answer_callback(callback, "Платёж не найден.", show_alert=True)
         return
 
@@ -873,7 +918,7 @@ async def cb_check_sbp_payment(
         )
         return
 
-    if not payment.external_payment_id or not _is_sbp_enabled(settings) or settings is None:
+    if not payment.external_payment_id or settings is None:
         await safe_answer_callback(
             callback,
             "Невозможно проверить статус платежа. Обратитесь в поддержку.",
@@ -881,10 +926,25 @@ async def cb_check_sbp_payment(
         )
         return
 
+    channel = payment.channel or (
+        await db.get_channel_by_id(session, payment.channel_id)
+        if payment.channel_id is not None
+        else None
+    )
+
     try:
-        provider = get_sbp_provider(settings)
-        status_value = await provider.check_status(payment.external_payment_id)
-    except (SBPProviderError, Exception) as exc:
+        if payment.provider == "yookassa" or (channel is not None and channel.has_yookassa):
+            if channel is None:
+                raise SBPProviderError("Канал платежа не найден.")
+            yk_client = build_channel_yookassa_client(channel, settings)
+            payment_info = await yk_client.get_payment(payment.external_payment_id)
+            status_value = YooKassaClient.map_status(payment_info.status)
+        elif settings.SBP_ENABLED:
+            provider = get_sbp_provider(settings)
+            status_value = await provider.check_status(payment.external_payment_id)
+        else:
+            raise SBPProviderError("Проверка статуса СБП для этого платежа недоступна.")
+    except (SBPProviderError, CryptoError, Exception) as exc:
         logger.error(
             "Failed to check SBP payment status (payment_id=%s, ext_id=%s): %s",
             payment.id,
@@ -905,19 +965,28 @@ async def cb_check_sbp_payment(
             payment=payment,
             notify_user=False,
         )
-        channel = payment.channel or await db.get_channel_by_id(session, payment.channel_id)
-        tariff = payment.tariff or await db.get_tariff_by_id(
-            session,
-            payment.tariff_id,
-            channel_id=payment.channel_id,
+        channel = channel or (
+            await db.get_channel_by_id(session, payment.channel_id)
+            if payment.channel_id is not None
+            else None
+        )
+        tariff = payment.tariff or (
+            await db.get_tariff_by_id(
+                session,
+                payment.tariff_id,
+                channel_id=payment.channel_id,
+            )
+            if payment.tariff_id is not None and payment.channel_id is not None
+            else None
         )
         channel_title = escape_html(channel.title) if channel else f"Канал #{payment.channel_id}"
         tariff_name = escape_html(tariff.name) if tariff else f"Тариф #{payment.tariff_id}"
         action_word = "продлена" if fulfillment.is_extended else "оформлена"
+        sub = fulfillment.subscription
         expiry_line = (
             "♾ <b>Срок доступа:</b> Навсегда"
-            if fulfillment.subscription.expires_at is None
-            else f"📅 <b>Доступ активен до:</b> {format_datetime(fulfillment.subscription.expires_at)}"
+            if sub is None or sub.expires_at is None
+            else f"📅 <b>Доступ активен до:</b> {format_datetime(sub.expires_at)}"
         )
 
         if fulfillment.invite_url is None:
@@ -955,14 +1024,19 @@ async def cb_check_sbp_payment(
             status=status_value,
         )
         if isinstance(callback.message, Message):
+            retry_markup = (
+                renew_subscription_kb(
+                    payment.channel_id,
+                    button_text="🔄 Выбрать тариф снова",
+                )
+                if payment.channel_id is not None
+                else back_to_main_kb()
+            )
             await safe_edit_text(
                 callback.message,
                 "❌ <b>Платёж по СБП был отменён или не завершён.</b>\n\n"
                 "Вы можете выбрать тариф и попробовать оплатить снова:",
-                reply_markup=renew_subscription_kb(
-                    payment.channel_id,
-                    button_text="🔄 Выбрать тариф снова",
-                ),
+                reply_markup=retry_markup,
             )
         await safe_answer_callback(callback, "Платёж отменён.", show_alert=True)
         return

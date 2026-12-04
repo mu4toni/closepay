@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Collection
 from dataclasses import asdict, dataclass
 
 from aiogram import Bot
@@ -12,8 +13,8 @@ from aiogram.exceptions import (
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from bot.database import requests as db
-from bot.database.models import Subscription
-from bot.keyboards import renew_subscription_kb
+from bot.database.models import PlatformSubscription, Subscription
+from bot.keyboards import renew_platform_access_kb, renew_subscription_kb
 from bot.utils import escape_html, format_datetime, utcnow
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,11 @@ class SubscriptionCheckResult:
     expired_processed: int = 0
     reminders_found: int = 0
     reminders_sent: int = 0
+    platform_expired_found: int = 0
+    platform_expired_processed: int = 0
+    platform_channels_paused: int = 0
+    platform_reminders_found: int = 0
+    platform_reminders_sent: int = 0
     errors: int = 0
 
     def to_dict(self) -> dict[str, int | str]:
@@ -202,11 +208,134 @@ async def _process_expiring_reminder(
     return delivered
 
 
+async def _process_expired_platform_subscription(
+    bot: Bot,
+    session: AsyncSession,
+    platform_sub: PlatformSubscription,
+    *,
+    root_admin_ids: Collection[int] = (),
+) -> int:
+    """Expire an overdue platform SaaS subscription, pause owner channels, and notify owner."""
+    user = platform_sub.user
+    await db.mark_platform_subscription_expired(session, platform_sub)
+
+    if user is None:
+        logger.warning(
+            "Marked platform subscription #%s expired, but user relation is missing.",
+            platform_sub.id,
+        )
+        return 0
+
+    is_privileged_admin = user.is_admin or user.telegram_id in root_admin_ids
+    paused_count = 0
+    if not is_privileged_admin:
+        paused_count = await db.pause_owner_channels(session, platform_sub.user_id)
+
+    lines = [
+        "🚫 <b>Срок вашего доступа владельца к боту истёк.</b>",
+    ]
+    if paused_count > 0:
+        lines.append(
+            f"\n⏸ Приём новых подписчиков в ваших каналах (<b>{paused_count}</b>) "
+            "временно приостановлен, пока вы не продлите доступ к платформе."
+        )
+    lines.append(
+        "\nПродлите доступ владельца, чтобы снова управлять каналами, тарифами и "
+        "возобновить приём новых подписчиков:"
+    )
+    text = "\n".join(lines)
+
+    try:
+        await bot.send_message(
+            chat_id=user.telegram_id,
+            text=text,
+            reply_markup=renew_platform_access_kb(
+                button_text="🔄 Продлить доступ к боту",
+            ),
+        )
+    except TelegramForbiddenError:
+        logger.info(
+            "Owner %s blocked the bot; skipping expiration notice for platform_sub #%s",
+            user.telegram_id,
+            platform_sub.id,
+        )
+    except (TelegramBadRequest, TelegramAPIError) as exc:
+        logger.warning(
+            "Failed to send platform expiration notice to user=%s for platform_sub #%s: %s",
+            user.telegram_id,
+            platform_sub.id,
+            exc,
+        )
+
+    return paused_count
+
+
+async def _process_expiring_platform_reminder(
+    bot: Bot,
+    session: AsyncSession,
+    platform_sub: PlatformSubscription,
+) -> bool:
+    """Send a 3-day reminder for an expiring platform SaaS subscription."""
+    user = platform_sub.user
+    if user is None:
+        await db.mark_platform_subscription_reminded(session, platform_sub)
+        return False
+
+    text = (
+        "⏳ <b>Напоминание о доступе к боту для владельцев</b>\n\n"
+        "Ваш доступ к функциям владельца каналов истекает "
+        f"<b>{format_datetime(platform_sub.expires_at)}</b>.\n\n"
+        "Продлите доступ заранее, чтобы управление каналами и приём новых подписчиков "
+        "не были приостановлены — новый срок прибавится к текущему:"
+    )
+
+    delivered = False
+    should_mark_reminded = True
+    try:
+        await bot.send_message(
+            chat_id=user.telegram_id,
+            text=text,
+            reply_markup=renew_platform_access_kb(
+                button_text="🔄 Продлить доступ к боту",
+            ),
+        )
+        delivered = True
+    except TelegramForbiddenError:
+        logger.info(
+            "Owner %s blocked the bot; marking platform_sub #%s as reminded to avoid retries",
+            user.telegram_id,
+            platform_sub.id,
+        )
+    except TelegramBadRequest as exc:
+        logger.warning(
+            "Bad request sending platform 3d reminder to user=%s (platform_sub #%s): %s",
+            user.telegram_id,
+            platform_sub.id,
+            exc,
+        )
+    except TelegramAPIError as exc:
+        # Transient network/rate-limit error: retry on the next cron invocation.
+        should_mark_reminded = False
+        logger.error(
+            "Transient Telegram API error sending platform 3d reminder to user=%s "
+            "(platform_sub #%s): %s",
+            user.telegram_id,
+            platform_sub.id,
+            exc,
+        )
+
+    if should_mark_reminded:
+        await db.mark_platform_subscription_reminded(session, platform_sub)
+    return delivered
+
+
 async def check_subscriptions(
     bot: Bot,
     session_maker: async_sessionmaker[AsyncSession],
+    *,
+    root_admin_ids: Collection[int] = (),
 ) -> SubscriptionCheckResult:
-    """Audit active subscriptions: expire & kick overdue users, remind expiring ones.
+    """Audit active channel and platform SaaS subscriptions.
 
     Intended to be invoked by Vercel Cron via ``GET /api/cron``.
     """
@@ -250,6 +379,62 @@ async def check_subscriptions(
                 logger.exception(
                     "Unexpected error sending 3-day reminder for subscription #%s",
                     subscription.id,
+                )
+
+        expired_platform_subs = await db.get_expired_platform_subscriptions(
+            session,
+            now=now,
+        )
+        result.platform_expired_found = len(expired_platform_subs)
+        logger.info(
+            "Found %d expired platform SaaS subscription(s)",
+            result.platform_expired_found,
+        )
+
+        for platform_sub in expired_platform_subs:
+            try:
+                paused_count = await _process_expired_platform_subscription(
+                    bot,
+                    session,
+                    platform_sub,
+                    root_admin_ids=root_admin_ids,
+                )
+                result.platform_expired_processed += 1
+                result.platform_channels_paused += paused_count
+            except Exception:
+                await session.rollback()
+                result.errors += 1
+                logger.exception(
+                    "Unexpected error processing expired platform subscription #%s",
+                    platform_sub.id,
+                )
+
+        reminding_platform_subs = await db.get_platform_subscriptions_to_remind(
+            session,
+            now=now,
+            days_ahead=3,
+        )
+        result.platform_reminders_found = len(reminding_platform_subs)
+        logger.info(
+            "Found %d platform SaaS subscription(s) requiring 3-day reminder",
+            result.platform_reminders_found,
+        )
+
+        for platform_sub in reminding_platform_subs:
+            try:
+                delivered = await _process_expiring_platform_reminder(
+                    bot,
+                    session,
+                    platform_sub,
+                )
+                if delivered:
+                    result.platform_reminders_sent += 1
+            except Exception:
+                await session.rollback()
+                result.errors += 1
+                logger.exception(
+                    "Unexpected error sending 3-day reminder for platform subscription #%s",
+                    platform_sub.id,
                 )
 
     return result

@@ -2,12 +2,25 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from typing import Annotated, Any
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 _TELEGRAM_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+_SECRET_FIELD_NAMES = frozenset(
+    {
+        "BOT_TOKEN",
+        "DATABASE_URL",
+        "WEBHOOK_SECRET",
+        "CRON_SECRET",
+        "ENCRYPTION_KEY",
+        "YOOKASSA_SECRET_KEY",
+        "SBP_SECRET_KEY",
+        "SBP_WEBHOOK_SECRET",
+    }
+)
 
 
 class Settings(BaseSettings):
@@ -49,6 +62,21 @@ class Settings(BaseSettings):
         ...,
         min_length=8,
         description="Bearer token sent by Vercel Cron in Authorization header",
+    )
+    ENCRYPTION_KEY: str | None = Field(
+        default=None,
+        description=(
+            "32-byte URL-safe base64 Fernet key used to encrypt sensitive payment "
+            "credentials stored in the database"
+        ),
+    )
+    YOOKASSA_SHOP_ID: str | None = Field(
+        default=None,
+        description="Platform YooKassa shopId for selling bot owner SaaS access via SBP",
+    )
+    YOOKASSA_SECRET_KEY: str | None = Field(
+        default=None,
+        description="Platform YooKassa secretKey for selling bot owner SaaS access via SBP",
     )
     SBP_ENABLED: bool = Field(
         default=False,
@@ -113,6 +141,57 @@ class Settings(BaseSettings):
                 "WEBHOOK_SECRET must contain only A-Z, a-z, 0-9, '_' and '-' (1-256 chars)"
             )
         return cleaned
+
+    @field_validator(
+        "ENCRYPTION_KEY",
+        "YOOKASSA_SHOP_ID",
+        "YOOKASSA_SECRET_KEY",
+        "SBP_SHOP_ID",
+        "SBP_SECRET_KEY",
+        "SBP_WEBHOOK_SECRET",
+        "SBP_RETURN_URL",
+        mode="before",
+    )
+    @classmethod
+    def normalize_optional_str(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
+        return value
+
+    @property
+    def effective_platform_yookassa_shop_id(self) -> str | None:
+        return self.YOOKASSA_SHOP_ID or self.SBP_SHOP_ID
+
+    @property
+    def effective_platform_yookassa_secret_key(self) -> str | None:
+        return self.YOOKASSA_SECRET_KEY or self.SBP_SECRET_KEY
+
+    @property
+    def has_platform_yookassa(self) -> bool:
+        return bool(
+            self.effective_platform_yookassa_shop_id
+            and self.effective_platform_yookassa_secret_key
+        )
+
+    @property
+    def yookassa_webhook_endpoint(self) -> str:
+        """Full YooKassa webhook URL pointing to /api/payments/yookassa/webhook."""
+        base = self.WEBHOOK_URL.removesuffix("/api/webhook").rstrip("/")
+        return f"{base}/api/payments/yookassa/webhook"
+
+    def require_encryption_key(self) -> str:
+        """Return validated Fernet ENCRYPTION_KEY or raise a clear error if unset/invalid."""
+        from bot.utils.crypto import require_encryption_key
+
+        return require_encryption_key(self.ENCRYPTION_KEY)
+
+    def __repr_args__(self) -> Iterable[tuple[str | None, Any]]:
+        for key, value in super().__repr_args__():
+            if key in _SECRET_FIELD_NAMES and value is not None:
+                yield key, "***"
+            else:
+                yield key, value
 
     @property
     def webhook_endpoint(self) -> str:

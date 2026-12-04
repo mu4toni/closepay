@@ -2,12 +2,37 @@ from __future__ import annotations
 
 import html
 import logging
+import re
 from datetime import datetime, timezone
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 logger = logging.getLogger(__name__)
+
+MINUTES_PER_DAY = 1440
+MINUTES_PER_MONTH = 30 * MINUTES_PER_DAY  # 43200
+MAX_DURATION_MONTHS = 120
+MAX_DURATION_DAYS = 3650
+MAX_DURATION_MINUTES = 525600
+
+_ZERO_ONLY_RE = re.compile(r"^0+$")
+_DURATION_SPACED_RE = re.compile(
+    r"^\s*"
+    r"(\d+)\s*(?:мес\.?|м|mo(?:nths?)?|m)?\s+"
+    r"(\d+)\s*(?:дн\.?|д|days?|d)?\s+"
+    r"(\d+)\s*(?:мин\.?|м|min(?:utes?)?)?"
+    r"\s*$",
+    re.IGNORECASE,
+)
+_DURATION_COMPACT_RE = re.compile(
+    r"^\s*"
+    r"(\d+)\s*(?:мес\.?|м)\s*"
+    r"(\d+)\s*(?:дн\.?|д)\s*"
+    r"(\d+)\s*(?:мин\.?|м)"
+    r"\s*$",
+    re.IGNORECASE,
+)
 
 
 def utcnow() -> datetime:
@@ -20,21 +45,71 @@ def escape_html(text: str) -> str:
     return html.escape(text, quote=True)
 
 
-def format_duration(days: int) -> str:
-    """Format tariff duration in days into a human-readable Russian label."""
-    if days <= 0:
+def parse_duration_input(raw: str) -> int | None:
+    """Parse flexible duration input ``'months days minutes'`` (or ``'0'``) into total minutes.
+
+    Supported formats:
+    - ``'0'``, ``'0 0 0'``, ``'0м 0д 0м'``, ``'00м 00д 00м'`` -> ``0`` (lifetime)
+    - ``'1 10 10'``, ``'01 10 10'``, ``'0 0 15'``
+    - ``'1м 10д 10м'``, ``'1м 10д 10мин'``, ``'1 мес. 10 дн. 10 мин.'``
+
+    Returns ``None`` if the input cannot be parsed or exceeds bounds
+    (``months <= 120``, ``days <= 3650``, ``minutes <= 525600``).
+    """
+    if not isinstance(raw, str):
+        return None
+
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if _ZERO_ONLY_RE.fullmatch(cleaned):
+        return 0
+
+    match = _DURATION_SPACED_RE.fullmatch(cleaned) or _DURATION_COMPACT_RE.fullmatch(cleaned)
+    if match is None:
+        return None
+
+    months = int(match.group(1))
+    days = int(match.group(2))
+    minutes = int(match.group(3))
+
+    if (
+        months < 0
+        or days < 0
+        or minutes < 0
+        or months > MAX_DURATION_MONTHS
+        or days > MAX_DURATION_DAYS
+        or minutes > MAX_DURATION_MINUTES
+    ):
+        return None
+
+    return (months * MINUTES_PER_MONTH) + (days * MINUTES_PER_DAY) + minutes
+
+
+def format_duration(total_minutes: int) -> str:
+    """Format duration in minutes into a concise Russian label.
+
+    Decomposes into 30-day months (43200 min), days (1440 min), and minutes,
+    omitting zero parts. Returns ``'Навсегда'`` when ``total_minutes <= 0``.
+    """
+    if total_minutes <= 0:
         return "Навсегда"
-    mod100 = days % 100
-    mod10 = days % 10
-    if 11 <= mod100 <= 14:
-        suffix = "дней"
-    elif mod10 == 1:
-        suffix = "день"
-    elif 2 <= mod10 <= 4:
-        suffix = "дня"
-    else:
-        suffix = "дней"
-    return f"{days} {suffix}"
+
+    months, remainder = divmod(total_minutes, MINUTES_PER_MONTH)
+    days, minutes = divmod(remainder, MINUTES_PER_DAY)
+
+    parts: list[str] = []
+    if months > 0:
+        parts.append(f"{months} мес.")
+    if days > 0:
+        parts.append(f"{days} дн.")
+    if minutes > 0:
+        parts.append(f"{minutes} мин.")
+
+    return " ".join(parts) if parts else "Навсегда"
+
+
+format_duration_minutes = format_duration
 
 
 def format_datetime(dt: datetime | None) -> str:

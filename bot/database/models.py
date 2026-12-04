@@ -44,6 +44,13 @@ class PaymentProvider(StrEnum):
     SBP = "sbp"
 
 
+class PaymentScope(StrEnum):
+    """Scope of a payment: private channel subscription or platform SaaS access."""
+
+    CHANNEL = "channel"
+    PLATFORM = "platform"
+
+
 class Base(AsyncAttrs, DeclarativeBase):
     """Base SQLAlchemy 2.0 declarative class."""
 
@@ -88,6 +95,12 @@ class User(Base):
         back_populates="user",
         cascade="all, delete-orphan",
     )
+    platform_subscription: Mapped[PlatformSubscription | None] = relationship(
+        "PlatformSubscription",
+        back_populates="user",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
 
 
 class Channel(Base):
@@ -115,6 +128,12 @@ class Channel(Base):
         server_default="false",
         nullable=False,
     )
+    yookassa_shop_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    yookassa_secret_key_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    @property
+    def has_yookassa(self) -> bool:
+        return bool(self.yookassa_shop_id and self.yookassa_secret_key_enc)
 
     owner: Mapped[User] = relationship("User", back_populates="channels")
     tariffs: Mapped[list[Tariff]] = relationship(
@@ -148,8 +167,22 @@ class Tariff(Base):
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     price_stars: Mapped[int | None] = mapped_column(Integer, nullable=True)
     price_rub: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    duration_days: Mapped[int] = mapped_column(Integer, nullable=False)
+    duration_days: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    duration_minutes: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+    @property
+    def effective_duration_minutes(self) -> int:
+        if self.duration_minutes > 0:
+            return self.duration_minutes
+        if self.duration_days > 0:
+            return self.duration_days * 1440
+        return 0
 
     channel: Mapped[Channel] = relationship("Channel", back_populates="tariffs")
     subscriptions: Mapped[list[Subscription]] = relationship(
@@ -206,30 +239,129 @@ class Subscription(Base):
     )
 
 
+class PlatformTariff(Base):
+    """SaaS tariff plan granting channel-owner access to the bot."""
+
+    __tablename__ = "platform_tariffs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    price_rub: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    price_stars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_days: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    duration_minutes: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    sort_order: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default="0",
+        nullable=False,
+    )
+
+    @property
+    def effective_duration_minutes(self) -> int:
+        if self.duration_minutes > 0:
+            return self.duration_minutes
+        if self.duration_days > 0:
+            return self.duration_days * 1440
+        return 0
+
+    subscriptions: Mapped[list[PlatformSubscription]] = relationship(
+        "PlatformSubscription",
+        back_populates="tariff",
+    )
+    payments: Mapped[list[Payment]] = relationship(
+        "Payment",
+        back_populates="platform_tariff",
+    )
+
+
+class PlatformSubscription(Base):
+    """Purchased or granted owner access to the bot's SaaS features."""
+
+    __tablename__ = "platform_subscriptions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        unique=True,
+        index=True,
+        nullable=False,
+    )
+    tariff_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("platform_tariffs.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16),
+        default=SubscriptionStatus.ACTIVE.value,
+        index=True,
+        nullable=False,
+    )
+    reminded_3d: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        onupdate=utcnow,
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    user: Mapped[User] = relationship("User", back_populates="platform_subscription")
+    tariff: Mapped[PlatformTariff | None] = relationship(
+        "PlatformTariff",
+        back_populates="subscriptions",
+    )
+
+
 class Payment(Base):
     __tablename__ = "payments"
     __table_args__ = (
         Index("ix_payments_channel_status_created_at", "channel_id", "status", "created_at"),
+        Index("ix_payments_scope_status_created_at", "payment_scope", "status", "created_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    payment_scope: Mapped[str] = mapped_column(
+        String(16),
+        default=PaymentScope.CHANNEL.value,
+        server_default=PaymentScope.CHANNEL.value,
+        index=True,
+        nullable=False,
+    )
     user_id: Mapped[int] = mapped_column(
         Integer,
         ForeignKey("users.id", ondelete="CASCADE"),
         index=True,
         nullable=False,
     )
-    channel_id: Mapped[int] = mapped_column(
+    channel_id: Mapped[int | None] = mapped_column(
         Integer,
         ForeignKey("channels.id", ondelete="CASCADE"),
         index=True,
-        nullable=False,
+        nullable=True,
     )
-    tariff_id: Mapped[int] = mapped_column(
+    tariff_id: Mapped[int | None] = mapped_column(
         Integer,
         ForeignKey("tariffs.id", ondelete="RESTRICT"),
         index=True,
-        nullable=False,
+        nullable=True,
+    )
+    platform_tariff_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("platform_tariffs.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
     )
     subscription_id: Mapped[int | None] = mapped_column(
         Integer,
@@ -268,8 +400,12 @@ class Payment(Base):
     paid_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     user: Mapped[User] = relationship("User", back_populates="payments")
-    channel: Mapped[Channel] = relationship("Channel", back_populates="payments")
-    tariff: Mapped[Tariff] = relationship("Tariff", back_populates="payments")
+    channel: Mapped[Channel | None] = relationship("Channel", back_populates="payments")
+    tariff: Mapped[Tariff | None] = relationship("Tariff", back_populates="payments")
+    platform_tariff: Mapped[PlatformTariff | None] = relationship(
+        "PlatformTariff",
+        back_populates="payments",
+    )
     subscription: Mapped[Subscription | None] = relationship(
         "Subscription",
         back_populates="payments",

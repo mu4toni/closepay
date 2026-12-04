@@ -8,9 +8,13 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramFor
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.database import requests as db
-from bot.database.models import Payment
-from bot.database.models import Subscription
-from bot.keyboards import back_to_main_kb, invite_link_kb
+from bot.database.models import (
+    Payment,
+    PaymentScope,
+    PlatformSubscription,
+    Subscription,
+)
+from bot.keyboards import back_to_main_kb, invite_link_kb, platform_access_granted_kb
 from bot.utils import escape_html, format_datetime
 
 logger = logging.getLogger(__name__)
@@ -18,13 +22,122 @@ logger = logging.getLogger(__name__)
 
 @dataclass(slots=True)
 class FulfillmentResult:
-    """Outcome of fulfilling a paid subscription."""
+    """Outcome of fulfilling a paid channel or platform subscription."""
 
-    subscription: Subscription
-    is_extended: bool
-    invite_url: str | None
+    subscription: Subscription | None = None
+    platform_subscription: PlatformSubscription | None = None
+    is_extended: bool = False
+    invite_url: str | None = None
     already_fulfilled: bool = False
     dm_sent: bool = False
+
+
+def format_platform_access_granted_text(
+    platform_sub: PlatformSubscription,
+    *,
+    tariff_name: str | None = None,
+    amount_label: str | None = None,
+) -> str:
+    """Format confirmation message sent after activating/extending platform owner access."""
+    if platform_sub.expires_at is None:
+        header = (
+            "✅ <b>Оплата прошла!</b> Вам открыт <b>бессрочный</b> доступ "
+            "к функциям владельца каналов."
+        )
+    else:
+        header = (
+            "✅ <b>Оплата прошла!</b> Вам открыт доступ к функциям владельца каналов "
+            f"до <b>{platform_sub.expires_at.strftime('%d.%m.%Y')}</b>."
+        )
+
+    details: list[str] = []
+    if tariff_name:
+        tariff_line = f"💼 Тариф: <b>{escape_html(tariff_name)}</b>"
+        if amount_label:
+            tariff_line += f" ({amount_label})"
+        details.append(tariff_line)
+    if platform_sub.expires_at is not None:
+        details.append(
+            f"📅 Точное время окончания: <b>{format_datetime(platform_sub.expires_at)}</b>"
+        )
+
+    parts = [header]
+    if details:
+        parts.append("\n".join(details))
+    parts.append(
+        "Нажмите <b>«➕ Подключить канал»</b>, чтобы подключить канал или управлять существующими:"
+    )
+    return "\n\n".join(parts)
+
+
+async def _fulfill_platform_payment(
+    bot: Bot,
+    session: AsyncSession,
+    payment: Payment,
+    *,
+    notify_user: bool = True,
+) -> FulfillmentResult:
+    platform_sub, already_paid = await db.mark_payment_paid_and_activate_platform_access(
+        session,
+        payment,
+    )
+    if already_paid:
+        return FulfillmentResult(
+            subscription=None,
+            platform_subscription=platform_sub,
+            is_extended=False,
+            invite_url=None,
+            already_fulfilled=True,
+            dm_sent=False,
+        )
+
+    user = payment.user or await db.get_user_by_id(session, payment.user_id)
+    if user is None:
+        raise ValueError(
+            f"Missing user for platform payment #{payment.id} (user={payment.user_id})"
+        )
+
+    platform_tariff = payment.platform_tariff or (
+        await db.get_platform_tariff_by_id(session, payment.platform_tariff_id)
+        if payment.platform_tariff_id is not None
+        else None
+    )
+
+    dm_sent = False
+    if notify_user:
+        amount_label = (
+            f"{payment.amount} ⭐"
+            if payment.currency == "XTR"
+            else f"{payment.amount} ₽"
+        )
+        text = format_platform_access_granted_text(
+            platform_sub,
+            tariff_name=platform_tariff.name if platform_tariff is not None else None,
+            amount_label=amount_label,
+        )
+        try:
+            await bot.send_message(
+                chat_id=user.telegram_id,
+                text=text,
+                reply_markup=platform_access_granted_kb(),
+            )
+            dm_sent = True
+        except (TelegramForbiddenError, TelegramBadRequest, TelegramAPIError) as exc:
+            logger.warning(
+                "Failed to send platform fulfillment message to user=%s for payment #%s: %s",
+                user.telegram_id,
+                payment.id,
+                exc,
+            )
+
+    return FulfillmentResult(
+        subscription=None,
+        platform_subscription=platform_sub,
+        is_extended=False,
+        invite_url=None,
+        already_fulfilled=False,
+        dm_sent=dm_sent,
+    )
 
 
 async def fulfill_paid_subscription(
@@ -34,11 +147,25 @@ async def fulfill_paid_subscription(
     *,
     notify_user: bool = True,
 ) -> FulfillmentResult:
-    """Activate/extend subscription for a paid Payment, create invite link, and notify user.
+    """Activate/extend a channel or platform subscription for a paid Payment.
 
-    Idempotent: if ``payment`` is already ``"paid"`` and linked to a subscription,
+    Idempotent: if ``payment`` is already ``"paid"`` and fulfilled,
     it does not extend the subscription or send duplicate notifications.
     """
+    if payment.payment_scope == PaymentScope.PLATFORM.value:
+        return await _fulfill_platform_payment(
+            bot,
+            session,
+            payment,
+            notify_user=notify_user,
+        )
+
+    if payment.channel_id is None or payment.tariff_id is None:
+        raise ValueError(
+            f"Channel payment #{payment.id} is missing channel_id or tariff_id "
+            f"(channel={payment.channel_id}, tariff={payment.tariff_id})"
+        )
+
     subscription, is_extended, already_paid = await db.mark_payment_paid_and_activate_sub(
         session,
         payment,
@@ -46,6 +173,7 @@ async def fulfill_paid_subscription(
     if already_paid:
         return FulfillmentResult(
             subscription=subscription,
+            platform_subscription=None,
             is_extended=False,
             invite_url=None,
             already_fulfilled=True,

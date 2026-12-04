@@ -12,18 +12,22 @@ from aiogram.types import (
     CallbackQuery,
     ChatMemberAdministrator,
     ChatMemberOwner,
+    ChatMemberUpdated,
     Message,
     MessageOriginChannel,
     MessageOriginChat,
     MessageOriginHiddenUser,
     MessageOriginUser,
+    ReplyKeyboardRemove,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.config import Settings
 from bot.database import requests as db
-from bot.database.models import Channel, Tariff, User
+from bot.database.models import Channel, SubscriptionStatus, Tariff, User
+from bot.handlers.platform_billing import build_platform_paywall_view
 from bot.keyboards import (
+    CONNECT_CHANNEL_CANCEL_TEXT,
     GrantAccessActionCB,
     GrantAccessDaysCB,
     GrantAccessTariffCB,
@@ -37,15 +41,19 @@ from bot.keyboards import (
     channel_connected_kb,
     channel_stats_kb,
     channel_subscribers_kb,
+    channel_yookassa_kb,
     grant_access_options_kb,
     invite_link_kb,
     main_menu_kb,
     my_channels_kb,
+    select_channel_reply_kb,
     tariff_card_kb,
     tariff_delete_confirm_kb,
     tariff_duration_kb,
 )
+from bot.services import SBPProviderError, YooKassaClient
 from bot.states import (
+    ChannelYooKassaStates,
     ConnectChannelStates,
     CreateTariffStates,
     EditChannelStates,
@@ -53,20 +61,25 @@ from bot.states import (
     GrantAccessStates,
 )
 from bot.utils import (
+    CryptoError,
     build_channel_deeplink,
+    decrypt_secret,
+    encrypt_secret,
     escape_html,
     format_datetime,
     format_duration,
     format_tariff_prices,
+    mask_secret,
+    parse_duration_input,
     safe_answer_callback,
     safe_edit_text,
+    utcnow,
 )
 
 logger = logging.getLogger(__name__)
 
 router = Router(name="admin_channel")
 
-ALLOWED_TARIFF_DURATIONS = {0, 7, 30, 90}
 MAX_TARIFF_NAME_LENGTH = 64
 MIN_STARS_PRICE = 1
 MAX_STARS_PRICE = 100_000
@@ -76,6 +89,18 @@ MAX_DESCRIPTION_LENGTH = 500
 SUBSCRIBERS_PAGE_SIZE = 10
 MAX_GRANT_DAYS = 3650
 _USERNAME_RE = re.compile(r"^@[A-Za-z][A-Za-z0-9_]{3,31}$")
+_YOOKASSA_SHOP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+_DURATION_INPUT_HINT = (
+    "Выберите быстрый вариант кнопкой ниже или отправьте срок текстом в формате:\n"
+    "<code>00м 00д 00м</code> — например, <code>1 10 10</code> (1 месяц, 10 дней, 10 минут), "
+    "<code>0 0 15</code> (15 минут) или <code>0</code> (навсегда)."
+)
+_DURATION_INVALID_HINT = (
+    "❌ Некорректный формат срока.\n\n"
+    "Введите 3 неотрицательных числа (<b>месяцы дни минуты</b>) или <code>0</code> (навсегда).\n"
+    "Примеры: <code>1 10 10</code>, <code>0 0 15</code>, <code>1м 10д 10м</code>, <code>0</code>.\n"
+    "Или выберите готовый вариант кнопкой ниже:"
+)
 
 
 def _parse_optional_price(
@@ -102,14 +127,81 @@ def _parse_optional_price(
 # ---------------------------------------------------------------------------
 
 
-def _main_menu_text(full_name: str) -> str:
-    safe_name = escape_html(full_name)
-    return (
-        f"👋 Привет, <b>{safe_name}</b>!\n\n"
-        "Это SaaS-платформа для монетизации закрытых Telegram-каналов и чатов "
-        "с оплатой через <b>Telegram Stars (⭐)</b>.\n\n"
-        "Выберите действие:"
+def _get_root_admin_ids(settings: Settings | None) -> list[int]:
+    return list(settings.ADMIN_IDS) if settings is not None else []
+
+
+def _is_sbp_enabled(settings: Settings | None) -> bool:
+    return bool(
+        settings is not None and (settings.has_platform_yookassa or settings.SBP_ENABLED)
     )
+
+
+async def _build_main_menu_text(
+    session: AsyncSession,
+    user: User,
+    *,
+    is_admin: bool,
+) -> str:
+    safe_name = escape_html(user.full_name)
+    access_line: str | None = None
+
+    if is_admin:
+        access_line = "💼 Доступ владельца активен: <b>Бессрочно</b>"
+    else:
+        platform_sub = await db.get_platform_subscription(session, user.id)
+        now = utcnow()
+        if (
+            platform_sub is not None
+            and platform_sub.status == SubscriptionStatus.ACTIVE.value
+            and (platform_sub.expires_at is None or platform_sub.expires_at > now)
+        ):
+            if platform_sub.expires_at is None:
+                access_line = "💼 Доступ владельца активен: <b>Бессрочно</b>"
+            else:
+                access_line = (
+                    "💼 Доступ владельца активен до "
+                    f"<b>{platform_sub.expires_at.strftime('%d.%m.%Y')}</b>"
+                )
+
+    lines = [
+        f"👋 Привет, <b>{safe_name}</b>!\n",
+        "Это SaaS-платформа для монетизации закрытых Telegram-каналов и чатов "
+        "с оплатой через <b>СБП (₽)</b> и <b>Telegram Stars (⭐)</b>.",
+    ]
+    if access_line is not None:
+        lines.append(f"\n{access_line}")
+    lines.append("\nВыберите действие:")
+    return "\n".join(lines)
+
+
+async def _require_platform_access(
+    event: CallbackQuery | Message,
+    session: AsyncSession,
+    user: User,
+    settings: Settings | None,
+    *,
+    state: FSMContext | None = None,
+) -> bool:
+    """Verify active platform SaaS access for channel-owner actions; show paywall otherwise."""
+    if await db.has_platform_access(session, user.telegram_id, _get_root_admin_ids(settings)):
+        return True
+
+    if state is not None:
+        await state.clear()
+
+    text, markup = await build_platform_paywall_view(
+        session,
+        user.id,
+        sbp_enabled=_is_sbp_enabled(settings),
+    )
+    if isinstance(event, CallbackQuery):
+        if isinstance(event.message, Message):
+            await safe_edit_text(event.message, text, reply_markup=markup)
+        await safe_answer_callback(event)
+    else:
+        await event.answer(text, reply_markup=markup, disable_web_page_preview=True)
+    return False
 
 
 async def _get_cached_bot_username(bot: Bot, bot_username: str | None = None) -> str:
@@ -139,6 +231,11 @@ async def _render_channel_card(
 
     status_text = "🟢 Активен" if channel.is_active else "⏸ Приостановлен"
     public_text = "Да (виден в каталоге)" if channel.is_public else "Нет (только по ссылке)"
+    yookassa_text = (
+        f"✅ Подключена (<code>{escape_html(channel.yookassa_shop_id or '')}</code>)"
+        if channel.has_yookassa
+        else "<i>Не подключена</i>"
+    )
     description_text = (
         escape_html(channel.description) if channel.description else "<i>Не указано</i>"
     )
@@ -147,7 +244,7 @@ async def _render_channel_card(
         tariff_lines = []
         for tariff in tariffs:
             state_badge = "✅" if tariff.is_active else "⏸"
-            duration = format_duration(tariff.duration_days)
+            duration = format_duration(tariff.effective_duration_minutes)
             prices = format_tariff_prices(tariff.price_stars, tariff.price_rub)
             tariff_lines.append(
                 f"  {state_badge} <b>{escape_html(tariff.name)}</b> — "
@@ -161,6 +258,7 @@ async def _render_channel_card(
         f"📢 <b>{escape_html(channel.title)}</b>\n"
         f"Статус: {status_text}\n"
         f"👁 В каталоге: <b>{public_text}</b>\n"
+        f"💳 ЮKassa (СБП): {yookassa_text}\n"
         f"👥 Активных подписчиков: <b>{active_subscribers}</b>\n\n"
         f"📝 <b>Описание:</b>\n{description_text}\n\n"
         f"💳 <b>Тарифы</b> <i>(нажмите на тариф для управления)</i>:\n"
@@ -211,7 +309,7 @@ async def _render_tariff_card(
         if tariff.is_active
         else "⏸ Скрыт от новых подписчиков"
     )
-    duration = format_duration(tariff.duration_days)
+    duration = format_duration(tariff.effective_duration_minutes)
     stars_val = tariff.price_stars or 0
     rub_val = tariff.price_rub or 0
     stars_label = f"{stars_val} ⭐" if stars_val > 0 else "<i>отключено</i>"
@@ -289,8 +387,8 @@ def _extract_chat_target(message: Message) -> tuple[int | str | None, str | None
 
     return None, (
         "⚠️ Не удалось определить канал или чат.\n\n"
-        "Перешлите любое сообщение из нужного канала или отправьте числовой ID "
-        "чата (например, <code>-1001234567890</code>)."
+        "Нажмите кнопку <b>«📢 Выбрать канал»</b> или <b>«👥 Выбрать группу / чат»</b> "
+        "ниже, либо отправьте числовой ID (например, <code>-1001234567890</code>) или <code>@username</code>."
     )
 
 
@@ -316,10 +414,11 @@ async def cmd_start(
         username=message.from_user.username,
         full_name=message.from_user.full_name,
     )
-    root_admin_ids = settings.ADMIN_IDS if settings is not None else []
+    root_admin_ids = _get_root_admin_ids(settings)
     is_admin = await db.is_user_admin(session, user.telegram_id, root_admin_ids)
+    menu_text = await _build_main_menu_text(session, user, is_admin=is_admin)
     await message.answer(
-        _main_menu_text(user.full_name),
+        menu_text,
         reply_markup=main_menu_kb(is_admin=is_admin),
     )
 
@@ -338,12 +437,13 @@ async def cb_main_menu(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
-    root_admin_ids = settings.ADMIN_IDS if settings is not None else []
+    root_admin_ids = _get_root_admin_ids(settings)
     is_admin = await db.is_user_admin(session, user.telegram_id, root_admin_ids)
+    menu_text = await _build_main_menu_text(session, user, is_admin=is_admin)
     if isinstance(callback.message, Message):
         await safe_edit_text(
             callback.message,
-            _main_menu_text(user.full_name),
+            menu_text,
             reply_markup=main_menu_kb(is_admin=is_admin),
         )
     await safe_answer_callback(callback)
@@ -369,7 +469,12 @@ async def cb_cancel_fsm(
             username=callback.from_user.username,
             full_name=callback.from_user.full_name,
         )
-        if isinstance(channel_id, int):
+        root_admin_ids = _get_root_admin_ids(settings)
+        if isinstance(channel_id, int) and await db.has_platform_access(
+            session,
+            user.telegram_id,
+            root_admin_ids,
+        ):
             channel = await db.get_owner_channel(session, channel_id, user.id)
             if channel is not None:
                 if isinstance(tariff_id, int):
@@ -399,62 +504,33 @@ async def cb_cancel_fsm(
                 await safe_answer_callback(callback, "Действие отменено.")
                 return
 
-        root_admin_ids = settings.ADMIN_IDS if settings is not None else []
         is_admin = await db.is_user_admin(session, user.telegram_id, root_admin_ids)
+        menu_text = await _build_main_menu_text(session, user, is_admin=is_admin)
         await safe_edit_text(
             callback.message,
-            _main_menu_text(user.full_name),
+            menu_text,
             reply_markup=main_menu_kb(is_admin=is_admin),
         )
     await safe_answer_callback(callback, "Действие отменено.")
 
 
 # ---------------------------------------------------------------------------
-# Scenario A.2: Connect channel (FSM)
+# Scenario A.2: Connect channel (native picker, text ID/@username & auto-connect)
 # ---------------------------------------------------------------------------
 
 
-@router.callback_query(MenuCB.filter(F.action == "connect_channel"))
-async def cb_start_connect_channel(
-    callback: CallbackQuery,
-    bot: Bot,
-    state: FSMContext,
-    bot_username: str | None = None,
-) -> None:
-    resolved_username = await _get_cached_bot_username(bot, bot_username)
-    bot_mention = f"@{resolved_username}" if resolved_username else "этого бота"
-
-    await state.set_state(ConnectChannelStates.waiting_for_channel)
-    text = (
-        "➕ <b>Подключение закрытого канала или чата</b>\n\n"
-        f"1. Добавьте <b>{escape_html(bot_mention)}</b> в ваш канал/чат как администратора.\n"
-        "2. Выдайте боту права:\n"
-        "   • <b>Приглашение пользователей</b> (<code>can_invite_users</code>)\n"
-        "   • <b>Удаление / блокировка пользователей</b> (<code>can_restrict_members</code>)\n"
-        "3. Перешлите сюда любое сообщение из канала\n"
-        "   <i>(для закрытого чата можно отправить его ID, например <code>-1001234567890</code>)</i>."
-    )
-    if isinstance(callback.message, Message):
-        await safe_edit_text(callback.message, text, reply_markup=cancel_fsm_kb())
-    await safe_answer_callback(callback)
-
-
-@router.message(ConnectChannelStates.waiting_for_channel)
-async def process_connect_channel(
+async def _connect_channel_by_target(
     message: Message,
+    *,
     bot: Bot,
     session: AsyncSession,
     state: FSMContext,
+    user: User,
+    target: int | str,
+    bot_username: str | None = None,
 ) -> None:
+    """Validate bot/user admin permissions for ``target`` and register/update the channel."""
     if message.from_user is None:
-        return
-
-    target, error_hint = _extract_chat_target(message)
-    if target is None:
-        await message.answer(
-            error_hint or "⚠️ Перешлите сообщение из канала или укажите ID чата.",
-            reply_markup=cancel_fsm_kb(),
-        )
         return
 
     try:
@@ -464,21 +540,21 @@ async def process_connect_channel(
         await message.answer(
             "❌ Не удалось получить доступ к каналу/чату.\n"
             "Убедитесь, что бот добавлен в него как администратор, и попробуйте снова.",
-            reply_markup=cancel_fsm_kb(),
+            reply_markup=select_channel_reply_kb(),
         )
         return
     except TelegramAPIError as exc:
         logger.error("Unexpected Telegram API error during get_chat(%s): %s", target, exc)
         await message.answer(
             "❌ Временная ошибка Telegram API. Попробуйте ещё раз чуть позже.",
-            reply_markup=cancel_fsm_kb(),
+            reply_markup=select_channel_reply_kb(),
         )
         return
 
     if chat.type not in (ChatType.CHANNEL, ChatType.SUPERGROUP, ChatType.GROUP):
         await message.answer(
             "❌ Можно подключать только каналы, группы и супергруппы.",
-            reply_markup=cancel_fsm_kb(),
+            reply_markup=select_channel_reply_kb(),
         )
         return
 
@@ -489,8 +565,8 @@ async def process_connect_channel(
         logger.warning("get_chat_member(bot) failed for chat=%s: %s", chat.id, exc)
         await message.answer(
             "❌ Бот не состоит в этом канале/чате или не имеет прав администратора.\n"
-            "Добавьте бота в администраторы и отправьте сообщение снова.",
-            reply_markup=cancel_fsm_kb(),
+            "Добавьте бота в администраторы и выберите канал снова.",
+            reply_markup=select_channel_reply_kb(),
         )
         return
 
@@ -498,8 +574,8 @@ async def process_connect_channel(
         await message.answer(
             "❌ Бот не является администратором в этом канале/чате.\n"
             "Назначьте бота администратором с правами приглашения и удаления "
-            "пользователей, затем попробуйте снова.",
-            reply_markup=cancel_fsm_kb(),
+            "пользователей, затем выберите канал снова.",
+            reply_markup=select_channel_reply_kb(),
         )
         return
 
@@ -518,8 +594,8 @@ async def process_connect_channel(
             f"<b>{escape_html(chat.title or str(chat.id))}</b>.\n\n"
             "Выдайте недостающие права администратора:\n"
             f"{rights_text}\n\n"
-            "После выдачи прав снова перешлите сообщение из канала.",
-            reply_markup=cancel_fsm_kb(),
+            "После выдачи прав выберите канал снова кнопкой ниже.",
+            reply_markup=select_channel_reply_kb(),
         )
         return
 
@@ -538,23 +614,16 @@ async def process_connect_channel(
         )
         await message.answer(
             "❌ Не удалось проверить ваши права в этом канале/чате.",
-            reply_markup=cancel_fsm_kb(),
+            reply_markup=select_channel_reply_kb(),
         )
         return
 
     if not isinstance(user_member, (ChatMemberOwner, ChatMemberAdministrator)):
         await message.answer(
             "❌ Подключить канал может только его владелец или администратор.",
-            reply_markup=cancel_fsm_kb(),
+            reply_markup=select_channel_reply_kb(),
         )
         return
-
-    user = await db.upsert_user(
-        session,
-        telegram_id=message.from_user.id,
-        username=message.from_user.username,
-        full_name=message.from_user.full_name,
-    )
 
     chat_title = chat.title or f"Канал {chat.id}"
     existing = await db.get_channel_by_tg_id(session, chat.id)
@@ -563,7 +632,7 @@ async def process_connect_channel(
         if existing.owner_id != user.id:
             await message.answer(
                 "❌ Этот канал/чат уже подключён другим владельцем.",
-                reply_markup=cancel_fsm_kb(),
+                reply_markup=select_channel_reply_kb(),
             )
             return
 
@@ -574,13 +643,20 @@ async def process_connect_channel(
             is_active=True,
         )
         await state.clear()
-        await _show_channel_card_message(
-            message,
+        await message.answer(
+            "ℹ️ Этот канал уже был подключён — данные и права успешно обновлены!",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        text, tariffs = await _render_channel_card(
             session,
             bot,
             updated,
-            edit=False,
-            prefix_notice="ℹ️ Этот канал уже был подключён. Данные и права успешно обновлены!",
+            bot_username=bot_username,
+        )
+        await message.answer(
+            text,
+            reply_markup=channel_card_kb(updated, tariffs),
+            disable_web_page_preview=True,
         )
         return
 
@@ -594,11 +670,275 @@ async def process_connect_channel(
     await state.clear()
 
     await message.answer(
-        f"✅ Канал <b>{escape_html(channel.title)}</b> успешно подключён!\n\n"
-        "Теперь создайте первый тариф, чтобы подписчики могли оплачивать доступ "
-        "через Telegram Stars.",
+        f"✅ Канал <b>{escape_html(channel.title)}</b> успешно подключён!",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    await message.answer(
+        "Теперь создайте первый тариф и при необходимости подключите ЮKassa (СБП) "
+        "в карточке канала:",
         reply_markup=channel_connected_kb(channel.id),
     )
+
+
+@router.callback_query(MenuCB.filter(F.action == "connect_channel"))
+async def cb_start_connect_channel(
+    callback: CallbackQuery,
+    bot: Bot,
+    session: AsyncSession,
+    state: FSMContext,
+    bot_username: str | None = None,
+    settings: Settings | None = None,
+) -> None:
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
+
+    resolved_username = await _get_cached_bot_username(bot, bot_username)
+    bot_mention = f"@{resolved_username}" if resolved_username else "этого бота"
+
+    await state.set_state(ConnectChannelStates.waiting_for_channel)
+    text = (
+        "➕ <b>Подключение закрытого канала или чата</b>\n\n"
+        f"1. Добавьте <b>{escape_html(bot_mention)}</b> в ваш канал/чат как администратора.\n"
+        "2. Выдайте боту права:\n"
+        "   • <b>Приглашение пользователей</b> (<code>can_invite_users</code>)\n"
+        "   • <b>Удаление / блокировка пользователей</b> (<code>can_restrict_members</code>)\n"
+        "3. Нажмите кнопку <b>«📢 Выбрать канал»</b> или <b>«👥 Выбрать группу / чат»</b> ниже "
+        "(работает даже если в канале запрещена пересылка контента).\n\n"
+        "💡 <i>Канал также подключится автоматически сразу после назначения бота администратором. "
+        "В качестве запасного варианта можно отправить ID (<code>-1001234567890</code>) или <code>@username</code>.</i>"
+    )
+    if isinstance(callback.message, Message):
+        await callback.message.answer(
+            text,
+            reply_markup=select_channel_reply_kb(),
+        )
+    await safe_answer_callback(callback)
+
+
+@router.message(ConnectChannelStates.waiting_for_channel, F.chat_shared)
+async def process_connect_channel_shared(
+    message: Message,
+    bot: Bot,
+    session: AsyncSession,
+    state: FSMContext,
+    bot_username: str | None = None,
+    settings: Settings | None = None,
+) -> None:
+    if message.from_user is None or message.chat_shared is None:
+        return
+
+    user = await db.upsert_user(
+        session,
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
+    if not await _require_platform_access(message, session, user, settings, state=state):
+        return
+
+    await _connect_channel_by_target(
+        message,
+        bot=bot,
+        session=session,
+        state=state,
+        user=user,
+        target=message.chat_shared.chat_id,
+        bot_username=bot_username,
+    )
+
+
+@router.message(
+    ConnectChannelStates.waiting_for_channel,
+    F.text == CONNECT_CHANNEL_CANCEL_TEXT,
+)
+async def process_connect_channel_cancel(
+    message: Message,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    await state.clear()
+    await message.answer(
+        "Подключение канала отменено.",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    if message.from_user is None:
+        return
+
+    user = await db.upsert_user(
+        session,
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
+    root_admin_ids = _get_root_admin_ids(settings)
+    is_admin = await db.is_user_admin(session, user.telegram_id, root_admin_ids)
+    menu_text = await _build_main_menu_text(session, user, is_admin=is_admin)
+    await message.answer(
+        menu_text,
+        reply_markup=main_menu_kb(is_admin=is_admin),
+    )
+
+
+@router.message(ConnectChannelStates.waiting_for_channel)
+async def process_connect_channel(
+    message: Message,
+    bot: Bot,
+    session: AsyncSession,
+    state: FSMContext,
+    bot_username: str | None = None,
+    settings: Settings | None = None,
+) -> None:
+    if message.from_user is None:
+        return
+
+    user = await db.upsert_user(
+        session,
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
+    if not await _require_platform_access(message, session, user, settings, state=state):
+        return
+
+    target, error_hint = _extract_chat_target(message)
+    if target is None:
+        await message.answer(
+            error_hint
+            or "⚠️ Выберите канал кнопкой ниже или отправьте ID (-100...) / @username.",
+            reply_markup=select_channel_reply_kb(),
+        )
+        return
+
+    await _connect_channel_by_target(
+        message,
+        bot=bot,
+        session=session,
+        state=state,
+        user=user,
+        target=target,
+        bot_username=bot_username,
+    )
+
+
+@router.my_chat_member()
+async def on_bot_my_chat_member(
+    event: ChatMemberUpdated,
+    bot: Bot,
+    session: AsyncSession,
+    bot_username: str | None = None,
+    settings: Settings | None = None,
+) -> None:
+    """Auto-connect or reactivate a channel/chat when the bot is promoted with required rights."""
+    if event.chat.type not in (ChatType.CHANNEL, ChatType.SUPERGROUP, ChatType.GROUP):
+        return
+
+    new_member = event.new_chat_member
+    if not isinstance(new_member, ChatMemberAdministrator):
+        return
+    if not (new_member.can_invite_users and new_member.can_restrict_members):
+        return
+
+    actor = event.from_user
+    if actor is None or actor.is_bot:
+        return
+
+    root_admin_ids = _get_root_admin_ids(settings)
+    if not await db.has_platform_access(session, actor.id, root_admin_ids):
+        logger.info(
+            "Skipping auto-connect for chat=%s: actor=%s has no active platform access",
+            event.chat.id,
+            actor.id,
+        )
+        return
+
+    old_member = event.old_chat_member
+    already_had_rights = (
+        isinstance(old_member, ChatMemberAdministrator)
+        and bool(old_member.can_invite_users)
+        and bool(old_member.can_restrict_members)
+    )
+
+    user = await db.upsert_user(
+        session,
+        telegram_id=actor.id,
+        username=actor.username,
+        full_name=actor.full_name,
+    )
+    chat_title = event.chat.title or f"Канал {event.chat.id}"
+    existing = await db.get_channel_by_tg_id(session, event.chat.id)
+
+    if existing is not None:
+        if existing.owner_id != user.id:
+            logger.warning(
+                "Skipping auto-connect for chat=%s: already owned by user_id=%s (actor user_id=%s)",
+                event.chat.id,
+                existing.owner_id,
+                user.id,
+            )
+            return
+        if already_had_rights and existing.is_active and existing.title == chat_title:
+            return
+
+        channel = await db.update_channel(
+            session,
+            existing,
+            title=chat_title,
+            is_active=True,
+        )
+        prefix_notice = (
+            "✅ <b>Канал автоматически активирован!</b>\n"
+            "Права администратора бота подтверждены."
+        )
+    else:
+        chat_description: str | None = None
+        try:
+            full_chat = await bot.get_chat(event.chat.id)
+            chat_description = full_chat.description
+            if full_chat.title:
+                chat_title = full_chat.title
+        except TelegramAPIError:
+            pass
+
+        channel = await db.create_channel(
+            session,
+            owner_id=user.id,
+            tg_channel_id=event.chat.id,
+            title=chat_title,
+            description=chat_description,
+        )
+        prefix_notice = (
+            "✅ <b>Канал автоматически подключён!</b>\n"
+            "Бот получил права администратора — добавьте тарифы и при желании "
+            "подключите ЮKassa (СБП)."
+        )
+
+    text, tariffs = await _render_channel_card(
+        session,
+        bot,
+        channel,
+        bot_username=bot_username,
+    )
+    try:
+        await bot.send_message(
+            chat_id=actor.id,
+            text=f"{prefix_notice}\n\n{text}",
+            reply_markup=channel_card_kb(channel, tariffs),
+            disable_web_page_preview=True,
+        )
+    except (TelegramForbiddenError, TelegramBadRequest, TelegramAPIError) as exc:
+        logger.warning(
+            "Auto-connected channel=%s for actor=%s, but failed to send DM card: %s",
+            channel.id,
+            actor.id,
+            exc,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -611,6 +951,7 @@ async def cb_my_channels(
     callback: CallbackQuery,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     await state.clear()
     user = await db.upsert_user(
@@ -619,6 +960,8 @@ async def cb_my_channels(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
     channels = await db.get_owner_channels(session, user.id)
 
     if channels:
@@ -650,6 +993,7 @@ async def cb_view_channel(
     bot: Bot,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     await state.clear()
     user = await db.upsert_user(
@@ -658,6 +1002,8 @@ async def cb_view_channel(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
         await safe_answer_callback(callback, "Канал не найден или нет доступа.", show_alert=True)
@@ -680,6 +1026,7 @@ async def cb_toggle_channel_public(
     callback_data: OwnerChannelCB,
     bot: Bot,
     session: AsyncSession,
+    settings: Settings | None = None,
 ) -> None:
     user = await db.upsert_user(
         session,
@@ -687,6 +1034,8 @@ async def cb_toggle_channel_public(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings):
+        return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
@@ -716,6 +1065,7 @@ async def cb_toggle_channel_active(
     callback_data: OwnerChannelCB,
     bot: Bot,
     session: AsyncSession,
+    settings: Settings | None = None,
 ) -> None:
     user = await db.upsert_user(
         session,
@@ -723,6 +1073,8 @@ async def cb_toggle_channel_active(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings):
+        return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
@@ -748,6 +1100,7 @@ async def cb_toggle_tariff(
     callback_data: OwnerTariffCB,
     bot: Bot,
     session: AsyncSession,
+    settings: Settings | None = None,
 ) -> None:
     user = await db.upsert_user(
         session,
@@ -755,6 +1108,8 @@ async def cb_toggle_tariff(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings):
+        return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
@@ -788,6 +1143,7 @@ async def cb_channel_stats(
     callback: CallbackQuery,
     callback_data: OwnerChannelCB,
     session: AsyncSession,
+    settings: Settings | None = None,
 ) -> None:
     user = await db.upsert_user(
         session,
@@ -795,6 +1151,8 @@ async def cb_channel_stats(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings):
+        return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
@@ -809,7 +1167,7 @@ async def cb_channel_stats(
             prices = format_tariff_prices(item.price_stars, item.price_rub)
             tariff_lines.append(
                 f"  {badge} <b>{escape_html(item.name)}</b> "
-                f"({prices} / {format_duration(item.duration_days)}): "
+                f"({prices} / {format_duration(item.duration_minutes)}): "
                 f"активных <b>{item.active_subscribers}</b>, всего <b>{item.total_subscriptions}</b>"
             )
         tariffs_section = "\n".join(tariff_lines)
@@ -849,6 +1207,7 @@ async def cb_start_edit_description(
     callback_data: OwnerChannelCB,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     user = await db.upsert_user(
         session,
@@ -856,6 +1215,8 @@ async def cb_start_edit_description(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
@@ -881,8 +1242,18 @@ async def process_edit_description(
     bot: Bot,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     if message.from_user is None or message.text is None:
+        return
+
+    user = await db.upsert_user(
+        session,
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
+    if not await _require_platform_access(message, session, user, settings, state=state):
         return
 
     raw_text = message.text.strip()
@@ -896,12 +1267,6 @@ async def process_edit_description(
 
     data = await state.get_data()
     channel_id = data.get("channel_id")
-    user = await db.upsert_user(
-        session,
-        telegram_id=message.from_user.id,
-        username=message.from_user.username,
-        full_name=message.from_user.full_name,
-    )
     channel = (
         await db.get_owner_channel(session, channel_id, user.id)
         if isinstance(channel_id, int)
@@ -949,6 +1314,7 @@ async def cb_start_add_tariff(
     callback_data: OwnerChannelCB,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     user = await db.upsert_user(
         session,
@@ -956,6 +1322,8 @@ async def cb_start_add_tariff(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
@@ -966,7 +1334,7 @@ async def cb_start_add_tariff(
 
     text = (
         f"➕ <b>Новый тариф для «{escape_html(channel.title)}»</b>\n\n"
-        "Шаг 1 из 3. Введите <b>название тарифа</b>\n"
+        "Шаг 1 из 4. Введите <b>название тарифа</b>\n"
         "<i>Например: «1 месяц», «Квартал VIP», «Доступ навсегда»</i>"
     )
     if isinstance(callback.message, Message):
@@ -1096,7 +1464,7 @@ async def process_tariff_price_rub(message: Message, state: FSMContext) -> None:
     await message.answer(
         f"Тариф: <b>{escape_html(tariff_name)}</b>\n"
         f"Стоимость: <b>{prices_label}</b>\n\n"
-        "Шаг 4 из 4. Выберите <b>срок действия доступа</b>:",
+        f"Шаг 4 из 4. Укажите <b>срок действия доступа</b>.\n{_DURATION_INPUT_HINT}",
         reply_markup=tariff_duration_kb(),
     )
 
@@ -1110,21 +1478,16 @@ async def process_tariff_price_rub_invalid(message: Message) -> None:
     )
 
 
-@router.callback_query(
-    CreateTariffStates.waiting_for_duration,
-    TariffDurationCB.filter(),
-)
-async def process_tariff_duration(
-    callback: CallbackQuery,
-    callback_data: TariffDurationCB,
+async def _finalize_tariff_creation(
+    *,
+    target_message: Message | None,
     bot: Bot,
     session: AsyncSession,
     state: FSMContext,
-) -> None:
-    if callback_data.days not in ALLOWED_TARIFF_DURATIONS:
-        await safe_answer_callback(callback, "Недопустимый срок действия.", show_alert=True)
-        return
-
+    user: User,
+    duration_minutes: int,
+    edit: bool,
+) -> tuple[bool, str]:
     data = await state.get_data()
     channel_id = data.get("channel_id")
     tariff_name = data.get("tariff_name")
@@ -1139,11 +1502,52 @@ async def process_tariff_duration(
         and isinstance(price_rub, int)
         and (price_stars > 0 or price_rub > 0)
     ):
-        await safe_answer_callback(
-            callback,
-            "Сессия создания тарифа устарела. Начните заново.",
-            show_alert=True,
+        return False, "Сессия создания тарифа устарела. Начните заново."
+
+    channel = await db.get_owner_channel(session, channel_id, user.id)
+    if channel is None:
+        return False, "Канал не найден."
+
+    tariff = await db.create_tariff(
+        session,
+        channel_id=channel.id,
+        name=tariff_name,
+        price_stars=price_stars,
+        price_rub=price_rub,
+        duration_minutes=duration_minutes,
+    )
+
+    prices_label = format_tariff_prices(tariff.price_stars, tariff.price_rub)
+    notice = (
+        f"✅ Тариф <b>{escape_html(tariff.name)}</b> "
+        f"({prices_label} / {format_duration(tariff.effective_duration_minutes)}) успешно добавлен!"
+    )
+    if target_message is not None:
+        await _show_channel_card_message(
+            target_message,
+            session,
+            bot,
+            channel,
+            edit=edit,
+            prefix_notice=notice,
         )
+    return True, "Тариф создан!"
+
+
+@router.callback_query(
+    CreateTariffStates.waiting_for_duration,
+    TariffDurationCB.filter(),
+)
+async def process_tariff_duration(
+    callback: CallbackQuery,
+    callback_data: TariffDurationCB,
+    bot: Bot,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    if callback_data.minutes < 0:
+        await safe_answer_callback(callback, "Недопустимый срок действия.", show_alert=True)
         return
 
     user = await db.upsert_user(
@@ -1152,41 +1556,66 @@ async def process_tariff_duration(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
-    channel = await db.get_owner_channel(session, channel_id, user.id)
-    if channel is None:
-        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+    if not await _require_platform_access(callback, session, user, settings, state=state):
         return
 
-    tariff = await db.create_tariff(
-        session,
-        channel_id=channel.id,
-        name=tariff_name,
-        price_stars=price_stars,
-        price_rub=price_rub,
-        duration_days=callback_data.days,
+    ok, feedback = await _finalize_tariff_creation(
+        target_message=callback.message if isinstance(callback.message, Message) else None,
+        bot=bot,
+        session=session,
+        state=state,
+        user=user,
+        duration_minutes=callback_data.minutes,
+        edit=True,
     )
+    await safe_answer_callback(callback, feedback, show_alert=not ok)
 
-    prices_label = format_tariff_prices(tariff.price_stars, tariff.price_rub)
-    notice = (
-        f"✅ Тариф <b>{escape_html(tariff.name)}</b> "
-        f"({prices_label} / {format_duration(tariff.duration_days)}) успешно добавлен!"
+
+@router.message(CreateTariffStates.waiting_for_duration, F.text)
+async def process_tariff_duration_text(
+    message: Message,
+    bot: Bot,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    if message.from_user is None or message.text is None:
+        return
+
+    user = await db.upsert_user(
+        session,
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
     )
-    if isinstance(callback.message, Message):
-        await _show_channel_card_message(
-            callback.message,
-            session,
-            bot,
-            channel,
-            edit=True,
-            prefix_notice=notice,
+    if not await _require_platform_access(message, session, user, settings, state=state):
+        return
+
+    total_minutes = parse_duration_input(message.text)
+    if total_minutes is None:
+        await message.answer(
+            _DURATION_INVALID_HINT,
+            reply_markup=tariff_duration_kb(),
         )
-    await safe_answer_callback(callback, "Тариф создан!")
+        return
+
+    ok, feedback = await _finalize_tariff_creation(
+        target_message=message,
+        bot=bot,
+        session=session,
+        state=state,
+        user=user,
+        duration_minutes=total_minutes,
+        edit=False,
+    )
+    if not ok:
+        await message.answer(f"❌ {escape_html(feedback)}", reply_markup=main_menu_kb())
 
 
 @router.message(CreateTariffStates.waiting_for_duration)
 async def process_tariff_duration_text_fallback(message: Message) -> None:
     await message.answer(
-        "⚠️ Выберите срок действия с помощью кнопок ниже:",
+        _DURATION_INVALID_HINT,
         reply_markup=tariff_duration_kb(),
     )
 
@@ -1202,6 +1631,7 @@ async def cb_view_tariff(
     callback_data: OwnerTariffCB,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     await state.clear()
     user = await db.upsert_user(
@@ -1210,6 +1640,8 @@ async def cb_view_tariff(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
@@ -1240,6 +1672,7 @@ async def cb_toggle_tariff_in_card(
     callback: CallbackQuery,
     callback_data: OwnerTariffCB,
     session: AsyncSession,
+    settings: Settings | None = None,
 ) -> None:
     user = await db.upsert_user(
         session,
@@ -1247,6 +1680,8 @@ async def cb_toggle_tariff_in_card(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings):
+        return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
@@ -1281,6 +1716,7 @@ async def cb_start_edit_tariff_name(
     callback_data: OwnerTariffCB,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     user = await db.upsert_user(
         session,
@@ -1288,6 +1724,8 @@ async def cb_start_edit_tariff_name(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
@@ -1320,8 +1758,18 @@ async def process_edit_tariff_name(
     message: Message,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     if message.from_user is None or message.text is None:
+        return
+
+    user = await db.upsert_user(
+        session,
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
+    if not await _require_platform_access(message, session, user, settings, state=state):
         return
 
     new_name = message.text.strip()
@@ -1338,12 +1786,6 @@ async def process_edit_tariff_name(
     tariff_id = data.get("tariff_id")
     await state.clear()
 
-    user = await db.upsert_user(
-        session,
-        telegram_id=message.from_user.id,
-        username=message.from_user.username,
-        full_name=message.from_user.full_name,
-    )
     channel = (
         await db.get_owner_channel(session, channel_id, user.id)
         if isinstance(channel_id, int)
@@ -1383,6 +1825,7 @@ async def cb_start_edit_tariff_price(
     callback_data: OwnerTariffCB,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     user = await db.upsert_user(
         session,
@@ -1390,6 +1833,8 @@ async def cb_start_edit_tariff_price(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
@@ -1424,8 +1869,18 @@ async def process_edit_tariff_price(
     message: Message,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     if message.from_user is None or message.text is None:
+        return
+
+    user = await db.upsert_user(
+        session,
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
+    if not await _require_platform_access(message, session, user, settings, state=state):
         return
 
     new_price = _parse_optional_price(
@@ -1447,12 +1902,6 @@ async def process_edit_tariff_price(
     channel_id = data.get("channel_id")
     tariff_id = data.get("tariff_id")
 
-    user = await db.upsert_user(
-        session,
-        telegram_id=message.from_user.id,
-        username=message.from_user.username,
-        full_name=message.from_user.full_name,
-    )
     channel = (
         await db.get_owner_channel(session, channel_id, user.id)
         if isinstance(channel_id, int)
@@ -1504,6 +1953,7 @@ async def cb_start_edit_tariff_price_rub(
     callback_data: OwnerTariffCB,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     user = await db.upsert_user(
         session,
@@ -1511,6 +1961,8 @@ async def cb_start_edit_tariff_price_rub(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
@@ -1545,8 +1997,18 @@ async def process_edit_tariff_price_rub(
     message: Message,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     if message.from_user is None or message.text is None:
+        return
+
+    user = await db.upsert_user(
+        session,
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
+    if not await _require_platform_access(message, session, user, settings, state=state):
         return
 
     new_price_rub = _parse_optional_price(
@@ -1568,12 +2030,6 @@ async def process_edit_tariff_price_rub(
     channel_id = data.get("channel_id")
     tariff_id = data.get("tariff_id")
 
-    user = await db.upsert_user(
-        session,
-        telegram_id=message.from_user.id,
-        username=message.from_user.username,
-        full_name=message.from_user.full_name,
-    )
     channel = (
         await db.get_owner_channel(session, channel_id, user.id)
         if isinstance(channel_id, int)
@@ -1619,11 +2075,13 @@ async def process_edit_tariff_price_rub_invalid(message: Message) -> None:
     )
 
 
-@router.callback_query(OwnerTariffCB.filter(F.action == "delete"))
-async def cb_request_delete_tariff(
+@router.callback_query(OwnerTariffCB.filter(F.action == "edit_duration"))
+async def cb_start_edit_tariff_duration(
     callback: CallbackQuery,
     callback_data: OwnerTariffCB,
     session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     user = await db.upsert_user(
         session,
@@ -1631,6 +2089,176 @@ async def cb_request_delete_tariff(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
+    channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
+    if channel is None:
+        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+        return
+
+    tariff = await db.get_tariff_by_id(
+        session,
+        callback_data.tariff_id,
+        channel_id=channel.id,
+    )
+    if tariff is None:
+        await safe_answer_callback(callback, "Тариф не найден.", show_alert=True)
+        return
+
+    await state.set_state(EditTariffStates.waiting_for_duration)
+    await state.update_data(channel_id=channel.id, tariff_id=tariff.id)
+
+    text = (
+        f"📅 <b>Редактирование срока тарифа «{escape_html(tariff.name)}»</b>\n\n"
+        f"Текущий срок: <b>{format_duration(tariff.effective_duration_minutes)}</b>\n\n"
+        f"{_DURATION_INPUT_HINT}"
+    )
+    if isinstance(callback.message, Message):
+        await safe_edit_text(callback.message, text, reply_markup=tariff_duration_kb())
+    await safe_answer_callback(callback)
+
+
+async def _finalize_edit_tariff_duration(
+    *,
+    target_message: Message | None,
+    session: AsyncSession,
+    state: FSMContext,
+    user: User,
+    duration_minutes: int,
+    edit: bool,
+) -> tuple[bool, str]:
+    data = await state.get_data()
+    channel_id = data.get("channel_id")
+    tariff_id = data.get("tariff_id")
+    await state.clear()
+
+    channel = (
+        await db.get_owner_channel(session, channel_id, user.id)
+        if isinstance(channel_id, int)
+        else None
+    )
+    tariff = (
+        await db.get_tariff_by_id(session, tariff_id, channel_id=channel.id)
+        if channel is not None and isinstance(tariff_id, int)
+        else None
+    )
+    if channel is None or tariff is None:
+        return False, "Канал или тариф не найден."
+
+    updated = await db.update_tariff(session, tariff, duration_minutes=duration_minutes)
+    notice = (
+        f"✅ Срок тарифа обновлён: "
+        f"<b>{format_duration(updated.effective_duration_minutes)}</b>."
+    )
+    if target_message is not None:
+        await _show_tariff_card_message(
+            target_message,
+            session,
+            channel,
+            updated,
+            edit=edit,
+            prefix_notice=notice,
+        )
+    return True, "Срок обновлён."
+
+
+@router.callback_query(
+    EditTariffStates.waiting_for_duration,
+    TariffDurationCB.filter(),
+)
+async def process_edit_tariff_duration_cb(
+    callback: CallbackQuery,
+    callback_data: TariffDurationCB,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    if callback_data.minutes < 0:
+        await safe_answer_callback(callback, "Недопустимый срок действия.", show_alert=True)
+        return
+
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
+
+    ok, feedback = await _finalize_edit_tariff_duration(
+        target_message=callback.message if isinstance(callback.message, Message) else None,
+        session=session,
+        state=state,
+        user=user,
+        duration_minutes=callback_data.minutes,
+        edit=True,
+    )
+    await safe_answer_callback(callback, feedback, show_alert=not ok)
+
+
+@router.message(EditTariffStates.waiting_for_duration, F.text)
+async def process_edit_tariff_duration_text(
+    message: Message,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    if message.from_user is None or message.text is None:
+        return
+
+    user = await db.upsert_user(
+        session,
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
+    if not await _require_platform_access(message, session, user, settings, state=state):
+        return
+
+    total_minutes = parse_duration_input(message.text)
+    if total_minutes is None:
+        await message.answer(
+            _DURATION_INVALID_HINT,
+            reply_markup=tariff_duration_kb(),
+        )
+        return
+
+    ok, feedback = await _finalize_edit_tariff_duration(
+        target_message=message,
+        session=session,
+        state=state,
+        user=user,
+        duration_minutes=total_minutes,
+        edit=False,
+    )
+    if not ok:
+        await message.answer(f"❌ {escape_html(feedback)}", reply_markup=main_menu_kb())
+
+
+@router.message(EditTariffStates.waiting_for_duration)
+async def process_edit_tariff_duration_invalid(message: Message) -> None:
+    await message.answer(
+        _DURATION_INVALID_HINT,
+        reply_markup=tariff_duration_kb(),
+    )
+
+
+@router.callback_query(OwnerTariffCB.filter(F.action == "delete"))
+async def cb_request_delete_tariff(
+    callback: CallbackQuery,
+    callback_data: OwnerTariffCB,
+    session: AsyncSession,
+    settings: Settings | None = None,
+) -> None:
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    if not await _require_platform_access(callback, session, user, settings):
+        return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
@@ -1663,9 +2291,10 @@ async def cb_request_delete_tariff(
         )
         return
 
+    prices_label = format_tariff_prices(tariff.price_stars, tariff.price_rub)
     text = (
         f"🗑 <b>Удаление тарифа «{escape_html(tariff.name)}»</b>\n\n"
-        f"Цена: <b>{tariff.price_stars} ⭐</b> · Срок: <b>{format_duration(tariff.duration_days)}</b>\n\n"
+        f"Цена: <b>{prices_label}</b> · Срок: <b>{format_duration(tariff.effective_duration_minutes)}</b>\n\n"
         "Вы уверены, что хотите безвозвратно удалить этот тариф?"
     )
     if isinstance(callback.message, Message):
@@ -1683,6 +2312,7 @@ async def cb_confirm_delete_tariff(
     callback_data: OwnerTariffCB,
     bot: Bot,
     session: AsyncSession,
+    settings: Settings | None = None,
 ) -> None:
     user = await db.upsert_user(
         session,
@@ -1690,6 +2320,8 @@ async def cb_confirm_delete_tariff(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings):
+        return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
@@ -1753,6 +2385,7 @@ async def cb_channel_subscribers(
     callback_data: OwnerSubscribersCB,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     await state.clear()
     user = await db.upsert_user(
@@ -1761,6 +2394,8 @@ async def cb_channel_subscribers(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
@@ -1833,15 +2468,19 @@ async def _resolve_manual_grant_tariff(
     duration_days: int,
 ) -> Tariff:
     tariffs = await db.get_channel_tariffs(session, channel_id, active_only=False)
+    target_minutes = duration_days * 1440
 
     active_match = next(
-        (item for item in tariffs if item.is_active and item.duration_days == duration_days),
+        (item for item in tariffs if item.is_active and item.effective_duration_minutes == target_minutes),
         None,
     )
     if active_match is not None:
         return active_match
 
-    any_match = next((item for item in tariffs if item.duration_days == duration_days), None)
+    any_match = next(
+        (item for item in tariffs if item.effective_duration_minutes == target_minutes),
+        None,
+    )
     if any_match is not None:
         return any_match
 
@@ -1992,6 +2631,7 @@ async def cb_start_grant_access(
     callback_data: OwnerChannelCB,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     user = await db.upsert_user(
         session,
@@ -1999,6 +2639,8 @@ async def cb_start_grant_access(
         username=callback.from_user.username,
         full_name=callback.from_user.full_name,
     )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
@@ -2024,6 +2666,7 @@ async def process_grant_access_user(
     bot: Bot,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     if message.from_user is None or message.text is None:
         return
@@ -2036,6 +2679,8 @@ async def process_grant_access_user(
         username=message.from_user.username,
         full_name=message.from_user.full_name,
     )
+    if not await _require_platform_access(message, session, owner, settings, state=state):
+        return
     channel = (
         await db.get_owner_channel(session, channel_id, owner.id)
         if isinstance(channel_id, int)
@@ -2124,7 +2769,17 @@ async def cb_grant_access_by_tariff(
     bot: Bot,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
+    owner = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    if not await _require_platform_access(callback, session, owner, settings, state=state):
+        return
+
     current_state = await state.get_state()
     data = await state.get_data()
     channel_id = data.get("channel_id")
@@ -2142,12 +2797,6 @@ async def cb_grant_access_by_tariff(
         )
         return
 
-    owner = await db.upsert_user(
-        session,
-        telegram_id=callback.from_user.id,
-        username=callback.from_user.username,
-        full_name=callback.from_user.full_name,
-    )
     channel = await db.get_owner_channel(session, callback_data.channel_id, owner.id)
     target_user = await db.get_user_by_id(session, target_user_id)
     tariff = (
@@ -2189,7 +2838,17 @@ async def cb_grant_access_by_days(
     bot: Bot,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
+    owner = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    if not await _require_platform_access(callback, session, owner, settings, state=state):
+        return
+
     current_state = await state.get_state()
     data = await state.get_data()
     channel_id = data.get("channel_id")
@@ -2211,12 +2870,6 @@ async def cb_grant_access_by_days(
         await safe_answer_callback(callback, "Недопустимое количество дней.", show_alert=True)
         return
 
-    owner = await db.upsert_user(
-        session,
-        telegram_id=callback.from_user.id,
-        username=callback.from_user.username,
-        full_name=callback.from_user.full_name,
-    )
     channel = await db.get_owner_channel(session, callback_data.channel_id, owner.id)
     target_user = await db.get_user_by_id(session, target_user_id)
 
@@ -2248,7 +2901,17 @@ async def cb_grant_access_custom_days(
     callback_data: GrantAccessActionCB,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
+    owner = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    if not await _require_platform_access(callback, session, owner, settings, state=state):
+        return
+
     current_state = await state.get_state()
     data = await state.get_data()
     channel_id = data.get("channel_id")
@@ -2295,8 +2958,18 @@ async def process_grant_access_days_text(
     bot: Bot,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     if message.from_user is None or message.text is None:
+        return
+
+    owner = await db.upsert_user(
+        session,
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
+    if not await _require_platform_access(message, session, owner, settings, state=state):
         return
 
     raw_days = message.text.strip()
@@ -2318,12 +2991,6 @@ async def process_grant_access_days_text(
     target_user_id = data.get("target_user_id")
     await state.clear()
 
-    owner = await db.upsert_user(
-        session,
-        telegram_id=message.from_user.id,
-        username=message.from_user.username,
-        full_name=message.from_user.full_name,
-    )
     channel = (
         await db.get_owner_channel(session, channel_id, owner.id)
         if isinstance(channel_id, int)
@@ -2362,3 +3029,378 @@ async def process_grant_access_days_invalid(message: Message) -> None:
         "(<code>0</code> — навсегда).",
         reply_markup=cancel_fsm_kb(),
     )
+
+
+# ---------------------------------------------------------------------------
+# Per-channel YooKassa (SBP) integration setup (FSM)
+# ---------------------------------------------------------------------------
+
+
+def _build_channel_yookassa_webhook_url(
+    channel_id: int,
+    settings: Settings | None,
+) -> str:
+    if settings is not None:
+        return f"{settings.yookassa_webhook_endpoint}?channel_id={channel_id}"
+    return f"https://<WEBHOOK_URL>/api/payments/yookassa/webhook?channel_id={channel_id}"
+
+
+def _render_yookassa_settings(
+    channel: Channel,
+    settings: Settings | None,
+    *,
+    masked_key_override: str | None = None,
+    notice: str | None = None,
+) -> str:
+    webhook_url = _build_channel_yookassa_webhook_url(channel.id, settings)
+    lines = [f"💳 <b>ЮKassa (СБП) — «{escape_html(channel.title)}»</b>"]
+    if notice:
+        lines.append(f"\n{notice}")
+
+    if channel.has_yookassa:
+        masked_key = masked_key_override
+        if masked_key is None:
+            if settings is not None and settings.ENCRYPTION_KEY and channel.yookassa_secret_key_enc:
+                try:
+                    decrypted = decrypt_secret(
+                        channel.yookassa_secret_key_enc,
+                        settings.ENCRYPTION_KEY,
+                    )
+                    masked_key = mask_secret(decrypted)
+                except CryptoError:
+                    masked_key = None
+        masked_display = (
+            f"<code>{escape_html(masked_key)}</code>"
+            if masked_key
+            else "<i>зашифрован (проверьте ENCRYPTION_KEY)</i>"
+        )
+        lines.extend(
+            [
+                "\n📌 Статус: <b>✅ Подключено</b>",
+                f"🏪 <b>shopId:</b> <code>{escape_html(channel.yookassa_shop_id or '')}</code>",
+                f"🔑 <b>Секретный ключ:</b> {masked_display}",
+                "",
+                "⚙️ <b>Настройка HTTP-уведомлений в личном кабинете ЮKassa:</b>",
+                "1. Откройте <i>Интеграция → HTTP-уведомления</i> в ЛК ЮKassa.",
+                "2. Укажите URL для уведомлений:",
+                f"<code>{escape_html(webhook_url)}</code>",
+                "3. Отметьте событие: <code>payment.succeeded</code> (и при желании <code>payment.canceled</code>).",
+                "4. Нажмите «Сохранить».",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "\n📌 Статус: <b>⚪ Не подключено</b>",
+                "",
+                "Подключите свой магазин ЮKassa (<code>shopId</code> + <code>secretKey</code>), "
+                "чтобы принимать оплату за подписку на этот канал напрямую по <b>СБП (₽)</b>.",
+                "<i>Секретный ключ проверяется через API ЮKassa, шифруется перед записью в БД "
+                "и никогда не отображается в открытом виде.</i>",
+            ]
+        )
+
+    return "\n".join(lines)
+
+
+@router.callback_query(OwnerChannelCB.filter(F.action == "yookassa"))
+async def cb_channel_yookassa(
+    callback: CallbackQuery,
+    callback_data: OwnerChannelCB,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    await state.clear()
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
+
+    channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
+    if channel is None:
+        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+        return
+
+    text = _render_yookassa_settings(channel, settings)
+    if isinstance(callback.message, Message):
+        await safe_edit_text(
+            callback.message,
+            text,
+            reply_markup=channel_yookassa_kb(channel),
+        )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(OwnerChannelCB.filter(F.action == "yookassa_setup"))
+async def cb_start_yookassa_setup(
+    callback: CallbackQuery,
+    callback_data: OwnerChannelCB,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
+
+    channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
+    if channel is None:
+        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+        return
+
+    if settings is None:
+        await safe_answer_callback(
+            callback,
+            "Конфигурация бота недоступна. Обратитесь к администратору.",
+            show_alert=True,
+        )
+        return
+
+    try:
+        settings.require_encryption_key()
+    except CryptoError as exc:
+        await safe_answer_callback(
+            callback,
+            f"Невозможно сохранить ключ: {exc}"[:195],
+            show_alert=True,
+        )
+        return
+
+    await state.clear()
+    await state.set_state(ChannelYooKassaStates.waiting_for_shop_id)
+    await state.update_data(channel_id=channel.id)
+
+    text = (
+        f"🔌 <b>Подключение ЮKassa для «{escape_html(channel.title)}»</b>\n\n"
+        "Шаг 1 из 2. Введите <b>shopId</b> вашего магазина ЮKassa\n"
+        "<i>(его можно найти в личном кабинете ЮKassa в разделе «Настройки → Магазин», "
+        "например <code>123456</code>):</i>"
+    )
+    if isinstance(callback.message, Message):
+        await safe_edit_text(callback.message, text, reply_markup=cancel_fsm_kb())
+    await safe_answer_callback(callback)
+
+
+@router.message(ChannelYooKassaStates.waiting_for_shop_id, F.text)
+async def process_yookassa_shop_id(
+    message: Message,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    if message.from_user is None or message.text is None:
+        return
+
+    user = await db.upsert_user(
+        session,
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
+    if not await _require_platform_access(message, session, user, settings, state=state):
+        return
+
+    shop_id = message.text.strip()
+    if not _YOOKASSA_SHOP_ID_RE.fullmatch(shop_id):
+        await message.answer(
+            "❌ Некорректный <b>shopId</b>. Введите идентификатор магазина без пробелов "
+            "(от 3 до 64 символов, например <code>123456</code>):",
+            reply_markup=cancel_fsm_kb(),
+        )
+        return
+
+    await state.update_data(yookassa_shop_id=shop_id)
+    await state.set_state(ChannelYooKassaStates.waiting_for_secret_key)
+    await message.answer(
+        f"🏪 shopId: <code>{escape_html(shop_id)}</code>\n\n"
+        "Шаг 2 из 2. Отправьте <b>секретный ключ (secretKey)</b> из раздела "
+        "<i>«Интеграция → Ключи API»</i> личного кабинета ЮKassa.\n\n"
+        "🔒 <i>Для безопасности бот сразу удалит ваше сообщение с ключом из чата "
+        "и сохранит ключ в БД в зашифрованном виде.</i>",
+        reply_markup=cancel_fsm_kb(),
+    )
+
+
+@router.message(ChannelYooKassaStates.waiting_for_shop_id)
+async def process_yookassa_shop_id_invalid(message: Message) -> None:
+    await message.answer(
+        "⚠️ Отправьте <b>shopId</b> магазина ЮKassa текстовым сообщением.",
+        reply_markup=cancel_fsm_kb(),
+    )
+
+
+@router.message(ChannelYooKassaStates.waiting_for_secret_key, F.text)
+async def process_yookassa_secret_key(
+    message: Message,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    if message.from_user is None or message.text is None:
+        return
+
+    secret_key = message.text.strip()
+    try:
+        await message.delete()
+    except TelegramAPIError:
+        pass
+
+    user = await db.upsert_user(
+        session,
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
+    if not await _require_platform_access(message, session, user, settings, state=state):
+        return
+
+    if len(secret_key) < 10 or any(ch.isspace() for ch in secret_key):
+        await message.answer(
+            "❌ Некорректный <b>secretKey</b> (слишком короткий или содержит пробелы).\n"
+            "Отправьте корректный секретный ключ ЮKassa:",
+            reply_markup=cancel_fsm_kb(),
+        )
+        return
+
+    data = await state.get_data()
+    channel_id = data.get("channel_id")
+    shop_id = data.get("yookassa_shop_id")
+    if not isinstance(channel_id, int) or not isinstance(shop_id, str) or not shop_id:
+        await state.clear()
+        await message.answer(
+            "❌ Сессия настройки ЮKassa устарела. Откройте карточку канала и начните заново.",
+            reply_markup=main_menu_kb(),
+        )
+        return
+
+    channel = await db.get_owner_channel(session, channel_id, user.id)
+    if channel is None:
+        await state.clear()
+        await message.answer("❌ Канал не найден.", reply_markup=main_menu_kb())
+        return
+
+    if settings is None:
+        await state.clear()
+        await message.answer(
+            "❌ Конфигурация бота недоступна. Обратитесь к администратору.",
+            reply_markup=channel_yookassa_kb(channel),
+        )
+        return
+
+    try:
+        encryption_key = settings.require_encryption_key()
+    except CryptoError as exc:
+        await state.clear()
+        await message.answer(
+            f"❌ <b>Не удалось сохранить платёжный ключ:</b>\n{escape_html(str(exc))}",
+            reply_markup=channel_yookassa_kb(channel),
+        )
+        return
+
+    try:
+        client = YooKassaClient(shop_id=shop_id, secret_key=secret_key)
+        is_valid, account_info, error_msg = await client.verify_credentials()
+    except SBPProviderError as exc:
+        is_valid, account_info, error_msg = False, None, str(exc)
+
+    if not is_valid:
+        await message.answer(
+            "❌ <b>Не удалось проверить ключи ЮKassa</b>\n\n"
+            f"{escape_html(error_msg or 'Проверьте shopId и secretKey и попробуйте снова.')}\n\n"
+            "Отправьте корректный <b>secretKey</b> или нажмите «❌ Отмена»:",
+            reply_markup=cancel_fsm_kb(),
+        )
+        return
+
+    encrypted_key = encrypt_secret(secret_key, encryption_key)
+    masked_key = mask_secret(secret_key)
+    updated = await db.update_channel_yookassa(
+        session,
+        channel,
+        shop_id=shop_id,
+        secret_key_enc=encrypted_key,
+    )
+    await state.clear()
+
+    mode_badge = (
+        " <i>(тестовый магазин)</i>"
+        if account_info is not None and account_info.test
+        else ""
+    )
+    notice = f"✅ <b>Ключи ЮKassa проверены и сохранены{mode_badge}!</b>"
+    text = _render_yookassa_settings(
+        updated,
+        settings,
+        masked_key_override=masked_key,
+        notice=notice,
+    )
+    await message.answer(
+        text,
+        reply_markup=channel_yookassa_kb(updated),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(ChannelYooKassaStates.waiting_for_secret_key)
+async def process_yookassa_secret_key_invalid(message: Message) -> None:
+    try:
+        await message.delete()
+    except TelegramAPIError:
+        pass
+    await message.answer(
+        "⚠️ Отправьте <b>secretKey</b> текстовым сообщением (оно будет сразу удалено).",
+        reply_markup=cancel_fsm_kb(),
+    )
+
+
+@router.callback_query(OwnerChannelCB.filter(F.action == "yookassa_disconnect"))
+async def cb_yookassa_disconnect(
+    callback: CallbackQuery,
+    callback_data: OwnerChannelCB,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    await state.clear()
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
+
+    channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
+    if channel is None:
+        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+        return
+
+    updated = await db.update_channel_yookassa(
+        session,
+        channel,
+        shop_id=None,
+        secret_key_enc=None,
+    )
+    text = _render_yookassa_settings(
+        updated,
+        settings,
+        notice="🗑 ЮKassa отключена. Оплата по СБП для этого канала больше недоступна.",
+    )
+    if isinstance(callback.message, Message):
+        await safe_edit_text(
+            callback.message,
+            text,
+            reply_markup=channel_yookassa_kb(updated),
+        )
+    await safe_answer_callback(callback, "ЮKassa отключена.")

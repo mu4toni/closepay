@@ -14,7 +14,10 @@ from bot.database.models import (
     Channel,
     Payment,
     PaymentProvider,
+    PaymentScope,
     PaymentStatus,
+    PlatformSubscription,
+    PlatformTariff,
     Subscription,
     SubscriptionStatus,
     Tariff,
@@ -33,6 +36,7 @@ class TariffStat:
     active_subscribers: int
     total_subscriptions: int
     price_rub: int | None = None
+    duration_minutes: int = 0
 
 
 @dataclass(slots=True)
@@ -333,6 +337,21 @@ async def update_channel(
     return channel
 
 
+async def update_channel_yookassa(
+    session: AsyncSession,
+    channel: Channel,
+    *,
+    shop_id: str | None,
+    secret_key_enc: str | None,
+) -> Channel:
+    """Save or clear encrypted YooKassa credentials for a specific channel."""
+    channel.yookassa_shop_id = shop_id
+    channel.yookassa_secret_key_enc = secret_key_enc
+    await session.commit()
+    await session.refresh(channel)
+    return channel
+
+
 # ---------------------------------------------------------------------------
 # Tariffs
 # ---------------------------------------------------------------------------
@@ -345,14 +364,22 @@ async def create_tariff(
     name: str,
     price_stars: int | None = None,
     price_rub: int | None = None,
-    duration_days: int,
+    duration_days: int = 0,
+    duration_minutes: int | None = None,
 ) -> Tariff:
+    resolved_minutes = (
+        max(0, duration_minutes)
+        if duration_minutes is not None
+        else max(0, duration_days) * 1440
+    )
+    resolved_days = resolved_minutes // 1440
     tariff = Tariff(
         channel_id=channel_id,
         name=name,
         price_stars=price_stars if price_stars and price_stars > 0 else None,
         price_rub=price_rub if price_rub and price_rub > 0 else None,
-        duration_days=duration_days,
+        duration_days=resolved_days,
+        duration_minutes=resolved_minutes,
         is_active=True,
     )
     session.add(tariff)
@@ -401,14 +428,24 @@ async def update_tariff(
     name: str | None = None,
     price_stars: int | None = None,
     price_rub: int | None = None,
+    duration_minutes: int | None = None,
+    duration_days: int | None = None,
 ) -> Tariff:
-    """Update mutable tariff attributes (name, Stars price, and/or RUB price)."""
+    """Update mutable tariff attributes (name, prices, and/or duration)."""
     if name is not None:
         tariff.name = name
     if price_stars is not None:
         tariff.price_stars = price_stars if price_stars > 0 else None
     if price_rub is not None:
         tariff.price_rub = price_rub if price_rub > 0 else None
+    if duration_minutes is not None:
+        resolved_minutes = max(0, duration_minutes)
+        tariff.duration_minutes = resolved_minutes
+        tariff.duration_days = resolved_minutes // 1440
+    elif duration_days is not None:
+        resolved_days = max(0, duration_days)
+        tariff.duration_days = resolved_days
+        tariff.duration_minutes = resolved_days * 1440
     await session.commit()
     await session.refresh(tariff)
     return tariff
@@ -452,14 +489,21 @@ async def create_manual_tariff(
     session: AsyncSession,
     *,
     channel_id: int,
-    duration_days: int,
+    duration_days: int = 0,
+    duration_minutes: int | None = None,
 ) -> Tariff:
     """Create a hidden zero-price tariff for manual grants when a channel has no tariffs."""
+    resolved_minutes = (
+        max(0, duration_minutes)
+        if duration_minutes is not None
+        else max(0, duration_days) * 1440
+    )
     tariff = Tariff(
         channel_id=channel_id,
         name="Ручной доступ",
         price_stars=0,
-        duration_days=duration_days,
+        duration_days=resolved_minutes // 1440,
+        duration_minutes=resolved_minutes,
         is_active=False,
     )
     session.add(tariff)
@@ -502,16 +546,23 @@ async def create_or_extend_subscription(
     channel_id: int,
     tariff: Tariff,
     duration_days_override: int | None = None,
+    duration_minutes_override: int | None = None,
     now: datetime | None = None,
 ) -> tuple[Subscription, bool]:
     """Create a new subscription or extend an existing active subscription.
 
+    Uses ``timedelta(minutes=...)`` for minute-level precision; if the resolved
+    duration is ``<= 0``, grants lifetime access (``expires_at = None``).
     Returns a tuple ``(subscription, is_extended)``.
     """
     current_time = now or utcnow()
-    effective_days = (
-        tariff.duration_days if duration_days_override is None else duration_days_override
-    )
+    if duration_minutes_override is not None:
+        effective_minutes = duration_minutes_override
+    elif duration_days_override is not None:
+        effective_minutes = duration_days_override * 1440
+    else:
+        effective_minutes = tariff.effective_duration_minutes
+
     existing = await get_active_subscription(
         session,
         user_id=user_id,
@@ -520,19 +571,19 @@ async def create_or_extend_subscription(
 
     if existing is not None:
         existing.tariff_id = tariff.id
-        if effective_days <= 0 or existing.expires_at is None:
+        if effective_minutes <= 0 or existing.expires_at is None:
             # Lifetime tariff or already lifetime subscription
             existing.expires_at = None
         else:
             base_time = existing.expires_at if existing.expires_at > current_time else current_time
-            existing.expires_at = base_time + timedelta(days=effective_days)
+            existing.expires_at = base_time + timedelta(minutes=effective_minutes)
         existing.reminded_3d = False
         await session.commit()
         await session.refresh(existing)
         return existing, True
 
     expires_at = (
-        None if effective_days <= 0 else current_time + timedelta(days=effective_days)
+        None if effective_minutes <= 0 else current_time + timedelta(minutes=effective_minutes)
     )
     subscription = Subscription(
         user_id=user_id,
@@ -685,6 +736,7 @@ async def get_channel_stats(session: AsyncSession, channel_id: int) -> ChannelSt
             Tariff.price_stars,
             Tariff.price_rub,
             Tariff.duration_days,
+            Tariff.duration_minutes,
             Tariff.is_active,
             func.count(Subscription.id).label("total_subs"),
             func.coalesce(func.sum(case((active_cond, 1), else_=0)), 0).label("active_subs"),
@@ -703,6 +755,7 @@ async def get_channel_stats(session: AsyncSession, channel_id: int) -> ChannelSt
             Tariff.price_stars,
             Tariff.price_rub,
             Tariff.duration_days,
+            Tariff.duration_minutes,
             Tariff.is_active,
         )
         .order_by(Tariff.price_stars.asc(), Tariff.price_rub.asc(), Tariff.id.asc())
@@ -716,6 +769,9 @@ async def get_channel_stats(session: AsyncSession, channel_id: int) -> ChannelSt
             price_stars=row.price_stars,
             price_rub=row.price_rub,
             duration_days=row.duration_days,
+            duration_minutes=(
+                row.duration_minutes if row.duration_minutes > 0 else row.duration_days * 1440
+            ),
             is_active=row.is_active,
             active_subscribers=int(row.active_subs or 0),
             total_subscriptions=int(row.total_subs or 0),
@@ -828,6 +884,21 @@ async def get_platform_stats(session: AsyncSession) -> dict[str, int]:
         )
     ).one()
 
+    active_platform_subscriptions = int(
+        (
+            await session.scalar(
+                select(func.count(PlatformSubscription.id)).where(
+                    PlatformSubscription.status == SubscriptionStatus.ACTIVE.value,
+                    or_(
+                        PlatformSubscription.expires_at.is_(None),
+                        PlatformSubscription.expires_at > now,
+                    ),
+                )
+            )
+        )
+        or 0
+    )
+
     revenue_row = (
         await session.execute(
             select(
@@ -873,6 +944,68 @@ async def get_platform_stats(session: AsyncSession) -> dict[str, int]:
                     ),
                     0,
                 ).label("revenue_30d_rub"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    Payment.payment_scope == PaymentScope.PLATFORM.value,
+                                    Payment.currency == "XTR",
+                                ),
+                                Payment.amount,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("platform_revenue_stars"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    Payment.payment_scope == PaymentScope.PLATFORM.value,
+                                    Payment.currency == "XTR",
+                                    Payment.created_at >= revenue_30d_since,
+                                ),
+                                Payment.amount,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("platform_revenue_30d_stars"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    Payment.payment_scope == PaymentScope.PLATFORM.value,
+                                    Payment.currency == "RUB",
+                                ),
+                                Payment.amount,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("platform_revenue_rub"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    Payment.payment_scope == PaymentScope.PLATFORM.value,
+                                    Payment.currency == "RUB",
+                                    Payment.created_at >= revenue_30d_since,
+                                ),
+                                Payment.amount,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("platform_revenue_30d_rub"),
             ).where(
                 Payment.status == PaymentStatus.PAID.value,
             )
@@ -885,11 +1018,235 @@ async def get_platform_stats(session: AsyncSession) -> dict[str, int]:
         "active_channels": int(channels_row.active or 0),
         "active_subscriptions": int(subs_row.active or 0),
         "expired_subscriptions": int(subs_row.expired or 0),
+        "active_platform_subscriptions": active_platform_subscriptions,
         "total_revenue_stars": int(revenue_row.total_revenue_stars or 0),
         "revenue_30d_stars": int(revenue_row.revenue_30d_stars or 0),
         "total_revenue_rub": int(revenue_row.total_revenue_rub or 0),
         "revenue_30d_rub": int(revenue_row.revenue_30d_rub or 0),
+        "platform_revenue_stars": int(revenue_row.platform_revenue_stars or 0),
+        "platform_revenue_30d_stars": int(revenue_row.platform_revenue_30d_stars or 0),
+        "platform_revenue_rub": int(revenue_row.platform_revenue_rub or 0),
+        "platform_revenue_30d_rub": int(revenue_row.platform_revenue_30d_rub or 0),
     }
+
+
+# ---------------------------------------------------------------------------
+# Platform SaaS Tariffs & Owner Access
+# ---------------------------------------------------------------------------
+
+
+async def get_platform_tariffs(
+    session: AsyncSession,
+    *,
+    active_only: bool = False,
+) -> list[PlatformTariff]:
+    """Fetch platform SaaS tariff plans ordered by ``sort_order`` and ``id``."""
+    stmt = select(PlatformTariff)
+    if active_only:
+        stmt = stmt.where(PlatformTariff.is_active.is_(True))
+    stmt = stmt.order_by(PlatformTariff.sort_order.asc(), PlatformTariff.id.asc())
+    result = await session.scalars(stmt)
+    return list(result.all())
+
+
+async def get_platform_tariff_by_id(
+    session: AsyncSession,
+    tariff_id: int,
+) -> PlatformTariff | None:
+    stmt = select(PlatformTariff).where(PlatformTariff.id == tariff_id)
+    return await session.scalar(stmt)
+
+
+async def create_platform_tariff(
+    session: AsyncSession,
+    *,
+    name: str,
+    duration_days: int = 0,
+    duration_minutes: int | None = None,
+    price_rub: int | None = None,
+    price_stars: int | None = None,
+    description: str | None = None,
+    is_active: bool = True,
+    sort_order: int = 0,
+) -> PlatformTariff:
+    """Create a new platform SaaS tariff for channel owners."""
+    resolved_minutes = (
+        max(0, duration_minutes)
+        if duration_minutes is not None
+        else max(0, duration_days) * 1440
+    )
+    tariff = PlatformTariff(
+        name=name,
+        description=description,
+        price_rub=price_rub if price_rub and price_rub > 0 else None,
+        price_stars=price_stars if price_stars and price_stars > 0 else None,
+        duration_days=resolved_minutes // 1440,
+        duration_minutes=resolved_minutes,
+        is_active=is_active,
+        sort_order=sort_order,
+    )
+    session.add(tariff)
+    await session.commit()
+    await session.refresh(tariff)
+    return tariff
+
+
+async def update_platform_tariff(
+    session: AsyncSession,
+    tariff: PlatformTariff,
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    set_description: bool = False,
+    price_rub: int | None = None,
+    price_stars: int | None = None,
+    duration_days: int | None = None,
+    duration_minutes: int | None = None,
+    is_active: bool | None = None,
+    sort_order: int | None = None,
+) -> PlatformTariff:
+    """Update mutable attributes of a platform SaaS tariff."""
+    if name is not None:
+        tariff.name = name
+    if set_description:
+        tariff.description = description
+    if price_rub is not None:
+        tariff.price_rub = price_rub if price_rub > 0 else None
+    if price_stars is not None:
+        tariff.price_stars = price_stars if price_stars > 0 else None
+    if duration_minutes is not None:
+        resolved_minutes = max(0, duration_minutes)
+        tariff.duration_minutes = resolved_minutes
+        tariff.duration_days = resolved_minutes // 1440
+    elif duration_days is not None:
+        resolved_days = max(0, duration_days)
+        tariff.duration_days = resolved_days
+        tariff.duration_minutes = resolved_days * 1440
+    if is_active is not None:
+        tariff.is_active = is_active
+    if sort_order is not None:
+        tariff.sort_order = sort_order
+    await session.commit()
+    await session.refresh(tariff)
+    return tariff
+
+
+async def delete_platform_tariff(
+    session: AsyncSession,
+    tariff: PlatformTariff,
+) -> bool:
+    """Delete a platform SaaS tariff safely."""
+    try:
+        await session.delete(tariff)
+        await session.commit()
+        return True
+    except IntegrityError:
+        await session.rollback()
+        return False
+
+
+async def get_platform_subscription(
+    session: AsyncSession,
+    user_id: int,
+) -> PlatformSubscription | None:
+    """Return the platform SaaS subscription record for ``user_id``, if any."""
+    stmt = (
+        select(PlatformSubscription)
+        .options(joinedload(PlatformSubscription.tariff))
+        .where(PlatformSubscription.user_id == user_id)
+    )
+    return await session.scalar(stmt)
+
+
+async def has_platform_access(
+    session: AsyncSession,
+    telegram_id: int,
+    root_admin_ids: Collection[int],
+) -> bool:
+    """Check whether a Telegram user can access channel-owner SaaS features.
+
+    Returns ``True`` if ``telegram_id`` is in ``root_admin_ids``, has
+    ``User.is_admin == True``, or holds an active non-expired ``PlatformSubscription``.
+    """
+    if telegram_id in root_admin_ids:
+        return True
+
+    user = await get_user_by_telegram_id(session, telegram_id)
+    if user is None:
+        return False
+    if user.is_admin:
+        return True
+
+    sub = await get_platform_subscription(session, user.id)
+    if sub is None or sub.status != SubscriptionStatus.ACTIVE.value:
+        return False
+    return sub.expires_at is None or sub.expires_at > utcnow()
+
+
+async def grant_or_extend_platform_access(
+    session: AsyncSession,
+    user_id: int,
+    duration_days: int | None = None,
+    tariff_id: int | None = None,
+    *,
+    duration_minutes: int | None = None,
+    now: datetime | None = None,
+) -> PlatformSubscription:
+    """Activate or extend a user's platform SaaS access.
+
+    Uses ``timedelta(minutes=...)`` for minute-level precision; if the resolved
+    duration is ``<= 0``, grants lifetime access (``expires_at = None``).
+    """
+    current_time = now or utcnow()
+    if duration_minutes is not None:
+        effective_minutes = duration_minutes
+    elif duration_days is not None:
+        effective_minutes = duration_days * 1440
+    else:
+        effective_minutes = 0
+
+    existing = await get_platform_subscription(session, user_id)
+
+    if existing is not None:
+        if tariff_id is not None:
+            existing.tariff_id = tariff_id
+        if effective_minutes <= 0:
+            existing.expires_at = None
+        elif (
+            existing.status == SubscriptionStatus.ACTIVE.value
+            and existing.expires_at is None
+        ):
+            existing.expires_at = None
+        else:
+            is_still_active = (
+                existing.status == SubscriptionStatus.ACTIVE.value
+                and existing.expires_at is not None
+                and existing.expires_at > current_time
+            )
+            base_time = existing.expires_at if is_still_active and existing.expires_at is not None else current_time
+            existing.expires_at = base_time + timedelta(minutes=effective_minutes)
+        existing.status = SubscriptionStatus.ACTIVE.value
+        existing.reminded_3d = False
+        existing.updated_at = current_time
+        await session.commit()
+        await session.refresh(existing)
+        return existing
+
+    expires_at = (
+        None if effective_minutes <= 0 else current_time + timedelta(minutes=effective_minutes)
+    )
+    sub = PlatformSubscription(
+        user_id=user_id,
+        tariff_id=tariff_id,
+        expires_at=expires_at,
+        status=SubscriptionStatus.ACTIVE.value,
+        reminded_3d=False,
+        updated_at=current_time,
+    )
+    session.add(sub)
+    await session.commit()
+    await session.refresh(sub)
+    return sub
 
 
 # ---------------------------------------------------------------------------
@@ -898,13 +1255,14 @@ async def get_platform_stats(session: AsyncSession) -> dict[str, int]:
 
 
 async def get_payment_by_id(session: AsyncSession, payment_id: int) -> Payment | None:
-    """Look up a payment by its primary key ID with related user/channel/tariff."""
+    """Look up a payment by its primary key ID with related entities."""
     stmt = (
         select(Payment)
         .options(
             joinedload(Payment.user),
             joinedload(Payment.channel),
             joinedload(Payment.tariff),
+            joinedload(Payment.platform_tariff),
         )
         .where(Payment.id == payment_id)
     )
@@ -930,6 +1288,7 @@ async def get_payment_by_external_id(
             joinedload(Payment.user),
             joinedload(Payment.channel),
             joinedload(Payment.tariff),
+            joinedload(Payment.platform_tariff),
         )
         .where(Payment.external_payment_id == external_payment_id)
     )
@@ -940,9 +1299,11 @@ async def create_payment(
     session: AsyncSession,
     *,
     user_id: int,
-    channel_id: int,
-    tariff_id: int,
     amount: int,
+    channel_id: int | None = None,
+    tariff_id: int | None = None,
+    platform_tariff_id: int | None = None,
+    payment_scope: str = PaymentScope.CHANNEL.value,
     external_payment_id: str | None = None,
     payment_url: str | None = None,
     subscription_id: int | None = None,
@@ -959,9 +1320,11 @@ async def create_payment(
 
     resolved_paid_at = paid_at or (utcnow() if status == PaymentStatus.PAID.value else None)
     payment = Payment(
+        payment_scope=payment_scope,
         user_id=user_id,
         channel_id=channel_id,
         tariff_id=tariff_id,
+        platform_tariff_id=platform_tariff_id,
         subscription_id=subscription_id,
         provider=provider,
         currency=currency,
@@ -1050,6 +1413,50 @@ async def mark_payment_paid_and_activate_sub(
     return subscription, is_extended, False
 
 
+async def mark_payment_paid_and_activate_platform_access(
+    session: AsyncSession,
+    payment: Payment,
+    *,
+    now: datetime | None = None,
+) -> tuple[PlatformSubscription, bool]:
+    """Atomically mark a platform payment as paid and activate/extend owner SaaS access.
+
+    Idempotent: if ``payment.status`` is already ``"paid"`` and ``paid_at`` is set,
+    does not extend the subscription again.
+    Returns ``(platform_subscription, already_paid)``.
+    """
+    current_time = now or utcnow()
+
+    if payment.status == PaymentStatus.PAID.value and payment.paid_at is not None:
+        existing_sub = await get_platform_subscription(session, payment.user_id)
+        if existing_sub is not None:
+            return existing_sub, True
+
+    platform_tariff = payment.platform_tariff or (
+        await get_platform_tariff_by_id(session, payment.platform_tariff_id)
+        if payment.platform_tariff_id is not None
+        else None
+    )
+    if platform_tariff is None:
+        raise ValueError(
+            f"PlatformTariff #{payment.platform_tariff_id} not found for payment #{payment.id}"
+        )
+
+    platform_sub = await grant_or_extend_platform_access(
+        session,
+        user_id=payment.user_id,
+        duration_minutes=platform_tariff.effective_duration_minutes,
+        tariff_id=platform_tariff.id,
+        now=current_time,
+    )
+
+    payment.status = PaymentStatus.PAID.value
+    payment.paid_at = current_time
+    await session.commit()
+    await session.refresh(payment)
+    return platform_sub, False
+
+
 # ---------------------------------------------------------------------------
 # Scheduler Queries
 # ---------------------------------------------------------------------------
@@ -1085,11 +1492,17 @@ async def get_subscriptions_to_remind(
     now: datetime | None = None,
     days_ahead: int = 3,
 ) -> list[Subscription]:
-    """Fetch active subscriptions expiring within ``days_ahead`` days not yet reminded."""
+    """Fetch active subscriptions expiring within ``days_ahead`` days not yet reminded.
+
+    Only includes tariffs whose total duration exceeds ``days_ahead`` days so that
+    short tariffs (e.g. 15 minutes or 1 day) do not receive misleading 3-day reminders.
+    """
     current_time = now or utcnow()
     threshold = current_time + timedelta(days=days_ahead)
+    min_tariff_minutes = days_ahead * 1440
     stmt = (
         select(Subscription)
+        .join(Tariff, Subscription.tariff_id == Tariff.id)
         .options(
             joinedload(Subscription.user),
             joinedload(Subscription.channel),
@@ -1101,6 +1514,13 @@ async def get_subscriptions_to_remind(
             Subscription.expires_at > current_time,
             Subscription.expires_at <= threshold,
             Subscription.reminded_3d.is_(False),
+            or_(
+                Tariff.duration_minutes > min_tariff_minutes,
+                and_(
+                    Tariff.duration_minutes == 0,
+                    Tariff.duration_days > days_ahead,
+                ),
+            ),
         )
     )
     result = await session.scalars(stmt)
@@ -1121,3 +1541,96 @@ async def mark_subscription_expired(
 ) -> None:
     subscription.status = SubscriptionStatus.EXPIRED.value
     await session.commit()
+
+
+async def get_expired_platform_subscriptions(
+    session: AsyncSession,
+    *,
+    now: datetime | None = None,
+) -> list[PlatformSubscription]:
+    """Fetch active platform SaaS subscriptions whose expiration has passed."""
+    current_time = now or utcnow()
+    stmt = (
+        select(PlatformSubscription)
+        .options(
+            joinedload(PlatformSubscription.user),
+            joinedload(PlatformSubscription.tariff),
+        )
+        .where(
+            PlatformSubscription.status == SubscriptionStatus.ACTIVE.value,
+            PlatformSubscription.expires_at.is_not(None),
+            PlatformSubscription.expires_at < current_time,
+        )
+    )
+    result = await session.scalars(stmt)
+    return list(result.all())
+
+
+async def get_platform_subscriptions_to_remind(
+    session: AsyncSession,
+    *,
+    now: datetime | None = None,
+    days_ahead: int = 3,
+) -> list[PlatformSubscription]:
+    """Fetch active platform SaaS subscriptions expiring within ``days_ahead`` days.
+
+    Skips subscriptions tied to short platform tariffs (``<= days_ahead`` days).
+    """
+    current_time = now or utcnow()
+    threshold = current_time + timedelta(days=days_ahead)
+    min_tariff_minutes = days_ahead * 1440
+    stmt = (
+        select(PlatformSubscription)
+        .outerjoin(PlatformTariff, PlatformSubscription.tariff_id == PlatformTariff.id)
+        .options(
+            joinedload(PlatformSubscription.user),
+            joinedload(PlatformSubscription.tariff),
+        )
+        .where(
+            PlatformSubscription.status == SubscriptionStatus.ACTIVE.value,
+            PlatformSubscription.expires_at.is_not(None),
+            PlatformSubscription.expires_at > current_time,
+            PlatformSubscription.expires_at <= threshold,
+            PlatformSubscription.reminded_3d.is_(False),
+            or_(
+                PlatformSubscription.tariff_id.is_(None),
+                PlatformTariff.duration_minutes > min_tariff_minutes,
+                and_(
+                    PlatformTariff.duration_minutes == 0,
+                    PlatformTariff.duration_days > days_ahead,
+                ),
+            ),
+        )
+    )
+    result = await session.scalars(stmt)
+    return list(result.all())
+
+
+async def mark_platform_subscription_reminded(
+    session: AsyncSession,
+    platform_sub: PlatformSubscription,
+) -> None:
+    platform_sub.reminded_3d = True
+    await session.commit()
+
+
+async def mark_platform_subscription_expired(
+    session: AsyncSession,
+    platform_sub: PlatformSubscription,
+) -> None:
+    platform_sub.status = SubscriptionStatus.EXPIRED.value
+    platform_sub.updated_at = utcnow()
+    await session.commit()
+
+
+async def pause_owner_channels(session: AsyncSession, owner_id: int) -> int:
+    """Pause all active channels owned by ``owner_id`` and return how many were paused."""
+    channels = await get_owner_channels(session, owner_id)
+    paused = 0
+    for ch in channels:
+        if ch.is_active:
+            ch.is_active = False
+            paused += 1
+    if paused > 0:
+        await session.commit()
+    return paused

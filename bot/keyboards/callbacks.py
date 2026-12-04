@@ -23,9 +23,9 @@ class OwnerTariffCB(CallbackData, prefix="otf"):
 
 
 class TariffDurationCB(CallbackData, prefix="tdur"):
-    """Tariff duration selection during tariff creation FSM."""
+    """Quick preset tariff duration (in minutes; 0 = lifetime) during tariff FSM."""
 
-    days: int
+    minutes: int
 
 
 class SubscriberChannelCB(CallbackData, prefix="sch"):
@@ -100,3 +100,22 @@ class SuperAdminCB(CallbackData, prefix="sadm"):
 
     action: str
     target_id: int = 0
+
+
+class BuyPlatformTariffCB(CallbackData, prefix="bplat"):
+    """Select a platform SaaS tariff to purchase owner access."""
+
+    tariff_id: int
+
+
+class PlatformPayMethodCB(CallbackData, prefix="ppmth"):
+    """Select payment method ('sbp' or 'stars') for a platform SaaS tariff."""
+
+    tariff_id: int
+    method: str
+
+
+class CheckPlatformPaymentCB(CallbackData, prefix="chkp"):
+    """Check status of a pending SBP payment for platform SaaS access."""
+
+    payment_id: int

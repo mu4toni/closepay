@@ -4,6 +4,7 @@ import logging
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -15,6 +16,41 @@ from sqlalchemy.pool import NullPool
 from bot.database.models import Base
 
 logger = logging.getLogger(__name__)
+
+_CHANNEL_YOOKASSA_MIGRATIONS_SQL = (
+    "ALTER TABLE channels ADD COLUMN IF NOT EXISTS yookassa_shop_id VARCHAR(64)",
+    "ALTER TABLE channels ADD COLUMN IF NOT EXISTS yookassa_secret_key_enc TEXT",
+    "ALTER TABLE tariffs ADD COLUMN IF NOT EXISTS duration_minutes INTEGER NOT NULL DEFAULT 0",
+    "UPDATE tariffs SET duration_minutes = duration_days * 1440 WHERE duration_minutes = 0 AND duration_days > 0",
+    "ALTER TABLE platform_tariffs ADD COLUMN IF NOT EXISTS duration_minutes INTEGER NOT NULL DEFAULT 0",
+    "UPDATE platform_tariffs SET duration_minutes = duration_days * 1440 WHERE duration_minutes = 0 AND duration_days > 0",
+)
+
+_ENABLE_PUBLIC_RLS_SQL = """
+DO $$
+DECLARE
+    tbl RECORD;
+BEGIN
+    FOR tbl IN
+        SELECT schemaname, tablename
+        FROM pg_tables
+        WHERE schemaname = 'public'
+          AND rowsecurity = false
+    LOOP
+        BEGIN
+            EXECUTE format(
+                'ALTER TABLE %I.%I ENABLE ROW LEVEL SECURITY',
+                tbl.schemaname,
+                tbl.tablename
+            );
+        EXCEPTION
+            WHEN insufficient_privilege THEN
+                NULL;
+        END;
+    END LOOP;
+END
+$$;
+"""
 
 _ASYNCPG_VALID_SSL_MODES = {
     "disable",
@@ -118,9 +154,18 @@ def create_session_maker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession
 
 
 async def init_db(engine: AsyncEngine) -> None:
-    """Create all database tables if they do not exist."""
+    """Create all database tables if they do not exist and enable PostgreSQL RLS.
+
+    Enabling ``ROW LEVEL SECURITY`` without permissive policies on ``public``
+    tables blocks reads/writes via Supabase's public Data API (``anon`` key)
+    while keeping full backend access for the table-owner / ``postgres`` role.
+    """
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if conn.dialect.name == "postgresql":
+            for ddl in _CHANNEL_YOOKASSA_MIGRATIONS_SQL:
+                await conn.execute(text(ddl))
+            await conn.execute(text(_ENABLE_PUBLIC_RLS_SQL))
 
 
 async def close_db(engine: AsyncEngine) -> None:

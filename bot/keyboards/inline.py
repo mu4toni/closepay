@@ -5,11 +5,20 @@ from collections.abc import Collection
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from bot.database.models import Channel, Subscription, SubscriptionStatus, Tariff, User
+from bot.database.models import (
+    Channel,
+    PlatformTariff,
+    Subscription,
+    SubscriptionStatus,
+    Tariff,
+    User,
+)
 from bot.keyboards.callbacks import (
+    BuyPlatformTariffCB,
     BuyTariffCB,
     CatalogPageCB,
     CheckPaymentCB,
+    CheckPlatformPaymentCB,
     GrantAccessActionCB,
     GrantAccessDaysCB,
     GrantAccessTariffCB,
@@ -18,12 +27,18 @@ from bot.keyboards.callbacks import (
     OwnerSubscribersCB,
     OwnerTariffCB,
     PayMethodCB,
+    PlatformPayMethodCB,
     SubscriberChannelCB,
     SubscriberInviteCB,
     SuperAdminCB,
     TariffDurationCB,
 )
-from bot.utils.formatting import format_duration, format_tariff_prices, utcnow
+from bot.utils.formatting import (
+    MINUTES_PER_DAY,
+    format_duration,
+    format_tariff_prices,
+    utcnow,
+)
 
 
 def main_menu_kb(*, is_admin: bool = False) -> InlineKeyboardMarkup:
@@ -112,7 +127,7 @@ def channel_card_kb(channel: Channel, tariffs: list[Tariff]) -> InlineKeyboardMa
 
     for tariff in tariffs:
         status_icon = "✅" if tariff.is_active else "⏸"
-        duration = format_duration(tariff.duration_days)
+        duration = format_duration(tariff.effective_duration_minutes)
         prices = format_tariff_prices(tariff.price_stars, tariff.price_rub)
         rows.append(
             [
@@ -162,6 +177,18 @@ def channel_card_kb(channel: Channel, tariffs: list[Tariff]) -> InlineKeyboardMa
                     channel_id=channel.id,
                 ).pack(),
             ),
+        ]
+    )
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="💳 ЮKassa (СБП)",
+                callback_data=OwnerChannelCB(
+                    action="yookassa",
+                    channel_id=channel.id,
+                ).pack(),
+            )
         ]
     )
 
@@ -221,6 +248,30 @@ def channel_stats_kb(channel_id: int) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
+def channel_yookassa_kb(channel: Channel) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    if channel.has_yookassa:
+        builder.button(
+            text="🔄 Обновить ключи ЮKassa",
+            callback_data=OwnerChannelCB(action="yookassa_setup", channel_id=channel.id),
+        )
+        builder.button(
+            text="🗑 Отключить ЮKassa",
+            callback_data=OwnerChannelCB(action="yookassa_disconnect", channel_id=channel.id),
+        )
+    else:
+        builder.button(
+            text="🔌 Подключить ЮKassa",
+            callback_data=OwnerChannelCB(action="yookassa_setup", channel_id=channel.id),
+        )
+    builder.button(
+        text="⬅️ Назад к каналу",
+        callback_data=OwnerChannelCB(action="view", channel_id=channel.id),
+    )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
 def tariff_card_kb(
     channel_id: int,
     tariff: Tariff,
@@ -233,6 +284,14 @@ def tariff_card_kb(
                 text="✏️ Название",
                 callback_data=OwnerTariffCB(
                     action="edit_name",
+                    channel_id=channel_id,
+                    tariff_id=tariff.id,
+                ).pack(),
+            ),
+            InlineKeyboardButton(
+                text="📅 Срок",
+                callback_data=OwnerTariffCB(
+                    action="edit_duration",
                     channel_id=channel_id,
                     tariff_id=tariff.id,
                 ).pack(),
@@ -392,7 +451,7 @@ def grant_access_options_kb(
 
     for tariff in tariffs:
         status_icon = "✅" if tariff.is_active else "⏸"
-        duration = format_duration(tariff.duration_days)
+        duration = format_duration(tariff.effective_duration_minutes)
         prices = format_tariff_prices(tariff.price_stars, tariff.price_rub)
         rows.append(
             [
@@ -454,10 +513,10 @@ def grant_access_options_kb(
 
 def tariff_duration_kb() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    builder.button(text="7 дней", callback_data=TariffDurationCB(days=7))
-    builder.button(text="30 дней", callback_data=TariffDurationCB(days=30))
-    builder.button(text="90 дней", callback_data=TariffDurationCB(days=90))
-    builder.button(text="♾ Навсегда", callback_data=TariffDurationCB(days=0))
+    builder.button(text="7 дн.", callback_data=TariffDurationCB(minutes=7 * MINUTES_PER_DAY))
+    builder.button(text="30 дн.", callback_data=TariffDurationCB(minutes=30 * MINUTES_PER_DAY))
+    builder.button(text="90 дн.", callback_data=TariffDurationCB(minutes=90 * MINUTES_PER_DAY))
+    builder.button(text="♾ Навсегда", callback_data=TariffDurationCB(minutes=0))
     builder.button(text="❌ Отмена", callback_data=MenuCB(action="cancel"))
     builder.adjust(2, 2, 1)
     return builder.as_markup()
@@ -481,7 +540,7 @@ def subscriber_tariffs_kb(
         has_stars = (tariff.price_stars or 0) > 0
         if not has_sbp and not has_stars:
             continue
-        duration = format_duration(tariff.duration_days)
+        duration = format_duration(tariff.effective_duration_minutes)
         prices = format_tariff_prices(
             tariff.price_stars,
             tariff.price_rub,
@@ -686,6 +745,10 @@ def super_admin_kb(*, is_root: bool = False) -> InlineKeyboardMarkup:
         callback_data=SuperAdminCB(action="stats"),
     )
     builder.button(
+        text="💼 Тарифы бота (SaaS)",
+        callback_data=SuperAdminCB(action="saas_tariffs"),
+    )
+    builder.button(
         text="📢 Каналы платформы",
         callback_data=SuperAdminCB(action="channels", target_id=0),
     )
@@ -704,6 +767,111 @@ def super_admin_kb(*, is_root: bool = False) -> InlineKeyboardMarkup:
     )
     builder.adjust(1)
     return builder.as_markup()
+
+
+def super_admin_saas_tariffs_kb(
+    tariffs: list[PlatformTariff],
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="➕ Создать тариф",
+                callback_data=SuperAdminCB(action="saas_tariff_create").pack(),
+            ),
+            InlineKeyboardButton(
+                text="🎁 Выдать доступ вручную",
+                callback_data=SuperAdminCB(action="saas_grant_access").pack(),
+            ),
+        ]
+    ]
+
+    for tariff in tariffs:
+        status_icon = "✅" if tariff.is_active else "⏸"
+        prices = format_tariff_prices(tariff.price_stars, tariff.price_rub)
+        duration = format_duration(tariff.effective_duration_minutes)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{status_icon} {tariff.name[:20]} — {prices} ({duration})",
+                    callback_data=SuperAdminCB(
+                        action="saas_tariff_view",
+                        target_id=tariff.id,
+                    ).pack(),
+                )
+            ]
+        )
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⬅️ Назад в админ-панель",
+                callback_data=MenuCB(action="admin_panel").pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def super_admin_saas_tariff_card_kb(tariff: PlatformTariff) -> InlineKeyboardMarkup:
+    toggle_label = "⏸ Выключить" if tariff.is_active else "✅ Включить"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✏️ Название",
+                    callback_data=SuperAdminCB(
+                        action="saas_edit_name",
+                        target_id=tariff.id,
+                    ).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="📅 Срок",
+                    callback_data=SuperAdminCB(
+                        action="saas_edit_days",
+                        target_id=tariff.id,
+                    ).pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="💰 Цена ₽",
+                    callback_data=SuperAdminCB(
+                        action="saas_edit_rub",
+                        target_id=tariff.id,
+                    ).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="⭐ Цена Stars",
+                    callback_data=SuperAdminCB(
+                        action="saas_edit_stars",
+                        target_id=tariff.id,
+                    ).pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=toggle_label,
+                    callback_data=SuperAdminCB(
+                        action="saas_toggle_tariff",
+                        target_id=tariff.id,
+                    ).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="🗑 Удалить",
+                    callback_data=SuperAdminCB(
+                        action="saas_delete_tariff",
+                        target_id=tariff.id,
+                    ).pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ К тарифам бота",
+                    callback_data=SuperAdminCB(action="saas_tariffs").pack(),
+                )
+            ],
+        ]
+    )
 
 
 def super_admin_stats_kb() -> InlineKeyboardMarkup:
@@ -820,3 +988,130 @@ def super_admin_admins_kb(
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def platform_tariffs_kb(
+    tariffs: list[PlatformTariff],
+    *,
+    sbp_enabled: bool = False,
+) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    for tariff in tariffs:
+        has_sbp = sbp_enabled and (tariff.price_rub or 0) > 0
+        has_stars = (tariff.price_stars or 0) > 0
+        if not has_sbp and not has_stars:
+            continue
+        duration = format_duration(tariff.effective_duration_minutes)
+        prices = format_tariff_prices(
+            tariff.price_stars,
+            tariff.price_rub,
+            include_sbp=sbp_enabled,
+            include_stars=True,
+        )
+        builder.button(
+            text=f"💼 {tariff.name[:22]} — {prices} ({duration})",
+            callback_data=BuyPlatformTariffCB(tariff_id=tariff.id),
+        )
+    builder.button(
+        text="🏠 Главное меню",
+        callback_data=MenuCB(action="main"),
+    )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def platform_payment_method_kb(tariff: PlatformTariff) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    if (tariff.price_rub or 0) > 0:
+        builder.button(
+            text=f"📱 Оплатить по СБП ({tariff.price_rub} ₽)",
+            callback_data=PlatformPayMethodCB(tariff_id=tariff.id, method="sbp"),
+        )
+    if (tariff.price_stars or 0) > 0:
+        builder.button(
+            text=f"⭐ Оплатить Stars ({tariff.price_stars} XTR)",
+            callback_data=PlatformPayMethodCB(tariff_id=tariff.id, method="stars"),
+        )
+    builder.button(
+        text="⬅️ Назад к тарифам",
+        callback_data=MenuCB(action="platform_access"),
+    )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def platform_sbp_payment_kb(
+    payment_url: str,
+    payment_id: int,
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔗 Перейти к оплате по СБП",
+                    url=payment_url,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔄 Я оплатил — проверить",
+                    callback_data=CheckPlatformPaymentCB(payment_id=payment_id).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ К тарифам бота",
+                    callback_data=MenuCB(action="platform_access").pack(),
+                )
+            ],
+        ]
+    )
+
+
+def platform_invoice_pay_kb(price_stars: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"⭐ Оплатить {price_stars} XTR",
+                    pay=True,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ К тарифам бота",
+                    callback_data=MenuCB(action="platform_access").pack(),
+                )
+            ],
+        ]
+    )
+
+
+def platform_access_granted_kb() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="➕ Подключить канал",
+        callback_data=MenuCB(action="connect_channel"),
+    )
+    builder.button(
+        text="📢 Мои каналы",
+        callback_data=MenuCB(action="my_channels"),
+    )
+    builder.button(
+        text="🏠 Главное меню",
+        callback_data=MenuCB(action="main"),
+    )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def renew_platform_access_kb(
+    *,
+    button_text: str = "🔄 Продлить доступ к боту",
+) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text=button_text,
+        callback_data=MenuCB(action="platform_access"),
+    )
+    return builder.as_markup()

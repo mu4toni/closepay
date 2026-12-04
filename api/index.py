@@ -15,15 +15,19 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request, status
 from pydantic import ValidationError
 from sqlalchemy import text
 
-from bot.database import PaymentStatus, requests as db
+from bot.database import PaymentScope, PaymentStatus, requests as db
 from bot.runtime import get_runtime, shutdown_runtime
 from bot.services import (
     SBPProviderError,
     SBPWebhookVerificationError,
+    YooKassaClient,
+    build_channel_yookassa_client,
+    build_platform_yookassa_client,
     check_subscriptions,
     fulfill_paid_subscription,
     get_sbp_provider,
 )
+from bot.utils import CryptoError, redact_secrets
 
 logging.basicConfig(
     level=logging.INFO,
@@ -96,7 +100,16 @@ def _sanitize_db_error(message: str, database_url: str | None = None) -> str:
     for secret in _extract_url_passwords(database_url):
         sanitized = sanitized.replace(secret, "***")
 
-    return sanitized
+    env_secrets = (
+        os.getenv("ENCRYPTION_KEY"),
+        os.getenv("YOOKASSA_SECRET_KEY"),
+        os.getenv("SBP_SECRET_KEY"),
+        os.getenv("SBP_WEBHOOK_SECRET"),
+        os.getenv("BOT_TOKEN"),
+        os.getenv("WEBHOOK_SECRET"),
+        os.getenv("CRON_SECRET"),
+    )
+    return redact_secrets(sanitized, env_secrets)
 
 
 def _secrets_match(provided: str | None, expected: str) -> bool:
@@ -274,12 +287,17 @@ async def sbp_payment_webhook(request: Request) -> dict[str, Any]:
                 payment=payment,
                 notify_user=True,
             )
-            return {
+            response: dict[str, Any] = {
                 "ok": True,
                 "status": "paid",
+                "scope": payment.payment_scope,
                 "already_fulfilled": fulfillment.already_fulfilled,
-                "subscription_id": fulfillment.subscription.id,
             }
+            if fulfillment.subscription is not None:
+                response["subscription_id"] = fulfillment.subscription.id
+            if fulfillment.platform_subscription is not None:
+                response["platform_subscription_id"] = fulfillment.platform_subscription.id
+            return response
 
         if (
             event.status in {PaymentStatus.CANCELED.value, PaymentStatus.FAILED.value}
@@ -292,6 +310,220 @@ async def sbp_payment_webhook(request: Request) -> dict[str, Any]:
             )
 
     return {"ok": True, "status": event.status}
+
+
+@app.post("/api/payments/yookassa/webhook")
+async def yookassa_payment_webhook(
+    request: Request,
+    channel_id: int | None = Query(default=None),
+) -> dict[str, Any]:
+    """Receive YooKassa HTTP notifications and verify payment status directly via YooKassa API.
+
+    Security model: webhook JSON payload is treated as untrusted input. Only ``object.id``
+    is extracted to locate the ``Payment`` record in PostgreSQL, resolve the corresponding
+    YooKassa credentials (channel owner's encrypted shop keys or platform Settings keys),
+    and perform a mandatory direct ``GET /v3/payments/{id}`` check against YooKassa before
+    activating any subscription or platform access.
+    """
+    try:
+        payload: Any = await request.json()
+    except ValueError as exc:
+        logger.warning("Rejected invalid YooKassa webhook JSON: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid JSON payload.",
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Webhook payload must be a JSON object.",
+        )
+
+    obj = payload.get("object")
+    if not isinstance(obj, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Webhook payload missing 'object' field.",
+        )
+
+    external_payment_id = str(obj.get("id") or "").strip()
+    if not external_payment_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Webhook payload missing 'object.id'.",
+        )
+
+    runtime = get_runtime()
+    if runtime.settings.AUTO_INIT_DB:
+        await runtime.ensure_db_initialized()
+
+    async with runtime.session_maker() as session:
+        payment = await db.get_payment_by_external_id(session, external_payment_id)
+        if payment is None:
+            logger.warning(
+                "Received YooKassa webhook for unknown payment external_id=%s (channel_id=%s)",
+                external_payment_id,
+                channel_id,
+            )
+            return {"ok": True, "status": "ignored"}
+
+        if channel_id is not None and (
+            payment.payment_scope != PaymentScope.CHANNEL.value
+            or payment.channel_id != channel_id
+        ):
+            logger.warning(
+                "YooKassa webhook channel_id mismatch: query=%s, payment_channel=%s, scope=%s, payment_id=%s",
+                channel_id,
+                payment.channel_id,
+                payment.payment_scope,
+                payment.id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Payment does not belong to the specified channel.",
+            )
+
+        # Idempotent fast path if already paid and fulfilled
+        if payment.status == PaymentStatus.PAID.value:
+            if (
+                payment.payment_scope == PaymentScope.PLATFORM.value
+                and payment.paid_at is not None
+            ):
+                return {
+                    "ok": True,
+                    "status": "paid",
+                    "scope": payment.payment_scope,
+                    "already_fulfilled": True,
+                }
+            if (
+                payment.payment_scope == PaymentScope.CHANNEL.value
+                and payment.subscription_id is not None
+            ):
+                return {
+                    "ok": True,
+                    "status": "paid",
+                    "scope": payment.payment_scope,
+                    "already_fulfilled": True,
+                    "subscription_id": payment.subscription_id,
+                }
+
+        # Resolve the exact YooKassa credentials for this payment scope
+        try:
+            if payment.payment_scope == PaymentScope.PLATFORM.value:
+                yk_client = build_platform_yookassa_client(runtime.settings)
+            else:
+                channel = payment.channel or (
+                    await db.get_channel_by_id(session, payment.channel_id)
+                    if payment.channel_id is not None
+                    else None
+                )
+                if channel is None:
+                    raise SBPProviderError(
+                        f"Channel #{payment.channel_id} not found for payment #{payment.id}."
+                    )
+                yk_client = build_channel_yookassa_client(channel, runtime.settings)
+        except (SBPProviderError, CryptoError) as exc:
+            logger.error(
+                "Cannot initialize YooKassa client for webhook payment #%s (scope=%s): %s",
+                payment.id,
+                payment.payment_scope,
+                exc,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="YooKassa credentials are not configured or cannot be decrypted.",
+            ) from exc
+
+        # Mandatory server-to-server verification against YooKassa GET /v3/payments/{id}
+        try:
+            verified = await yk_client.get_payment(external_payment_id)
+        except SBPProviderError as exc:
+            logger.error(
+                "Failed to verify YooKassa payment #%s (external_id=%s): %s",
+                payment.id,
+                external_payment_id,
+                exc,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to verify payment status with YooKassa API.",
+            ) from exc
+
+        if verified.payment_id != external_payment_id:
+            logger.warning(
+                "YooKassa verified payment_id mismatch: expected=%s got=%s",
+                external_payment_id,
+                verified.payment_id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Verified payment ID mismatch.",
+            )
+
+        if verified.status == "succeeded":
+            if verified.currency and verified.currency != "RUB":
+                logger.warning(
+                    "YooKassa payment #%s unexpected currency=%s",
+                    payment.id,
+                    verified.currency,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Unexpected payment currency.",
+                )
+            if verified.amount_value is not None:
+                try:
+                    paid_amount = int(round(float(verified.amount_value)))
+                except ValueError:
+                    paid_amount = None
+                if paid_amount is not None and paid_amount < payment.amount:
+                    logger.warning(
+                        "YooKassa payment #%s amount mismatch: expected>=%s got=%s",
+                        payment.id,
+                        payment.amount,
+                        paid_amount,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Verified payment amount is less than expected.",
+                    )
+
+            fulfillment = await fulfill_paid_subscription(
+                bot=runtime.bot,
+                session=session,
+                payment=payment,
+                notify_user=True,
+            )
+            response: dict[str, Any] = {
+                "ok": True,
+                "status": "paid",
+                "scope": payment.payment_scope,
+                "already_fulfilled": fulfillment.already_fulfilled,
+            }
+            if fulfillment.subscription is not None:
+                response["subscription_id"] = fulfillment.subscription.id
+            if fulfillment.platform_subscription is not None:
+                response["platform_subscription_id"] = fulfillment.platform_subscription.id
+            return response
+
+        if verified.status == "canceled" and payment.status == PaymentStatus.PENDING.value:
+            await db.update_payment_external_details(
+                session,
+                payment,
+                status=PaymentStatus.CANCELED.value,
+            )
+            return {
+                "ok": True,
+                "status": "canceled",
+                "scope": payment.payment_scope,
+            }
+
+        return {
+            "ok": True,
+            "status": YooKassaClient.map_status(verified.status),
+            "scope": payment.payment_scope,
+        }
 
 
 @app.get("/api/cron")
@@ -314,6 +546,7 @@ async def cron_check_subscriptions(
     result = await check_subscriptions(
         bot=runtime.bot,
         session_maker=runtime.session_maker,
+        root_admin_ids=runtime.settings.ADMIN_IDS,
     )
     return {"ok": True, **result.to_dict()}
 
@@ -339,7 +572,9 @@ async def set_telegram_webhook(
 
     await runtime.ensure_db_initialized()
 
-    allowed_updates = runtime.dp.resolve_used_update_types()
+    allowed_updates = list(runtime.dp.resolve_used_update_types())
+    if "my_chat_member" not in allowed_updates:
+        allowed_updates.append("my_chat_member")
     webhook_url = runtime.settings.webhook_endpoint
 
     try:

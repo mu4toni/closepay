@@ -11,6 +11,13 @@ from bot.services.payments.registry import (
     get_sbp_provider,
     register_sbp_provider,
 )
+from bot.services.payments.yookassa import (
+    YooKassaAccountInfo,
+    YooKassaClient,
+    YooKassaPaymentInfo,
+    build_channel_yookassa_client,
+    build_platform_yookassa_client,
+)
 
 __all__ = [
     "BaseSBPProvider",
@@ -19,7 +26,12 @@ __all__ = [
     "SBPProviderError",
     "SBPWebhookEvent",
     "SBPWebhookVerificationError",
+    "YooKassaAccountInfo",
+    "YooKassaClient",
+    "YooKassaPaymentInfo",
     "YooKassaSBPProvider",
+    "build_channel_yookassa_client",
+    "build_platform_yookassa_client",
     "get_sbp_provider",
     "register_sbp_provider",
 ]

@@ -6,8 +6,6 @@ import uuid
 from collections.abc import Callable, Mapping
 from typing import Any
 
-import httpx
-
 from bot.config import Settings
 from bot.services.payments.base import (
     BaseSBPProvider,
@@ -16,6 +14,8 @@ from bot.services.payments.base import (
     SBPWebhookEvent,
     SBPWebhookVerificationError,
 )
+from bot.services.payments.yookassa import YooKassaClient
+from bot.utils.crypto import mask_secret
 
 
 def _get_header_ci(headers: Mapping[str, str], name: str) -> str | None:
@@ -39,6 +39,9 @@ class MockSBPProvider(BaseSBPProvider):
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._webhook_secret = webhook_secret
+
+    def __repr__(self) -> str:
+        return f"MockSBPProvider(base_url={self._base_url!r})"
 
     async def create_payment(
         self,
@@ -94,10 +97,9 @@ class MockSBPProvider(BaseSBPProvider):
 
 
 class YooKassaSBPProvider(BaseSBPProvider):
-    """YooKassa REST API v3 provider for SBP (RUB) payments using ``httpx``."""
+    """YooKassa REST API v3 provider for SBP (RUB) payments backed by ``YooKassaClient``."""
 
     provider_name = "yookassa"
-    _BASE_URL = "https://api.yookassa.ru/v3/payments"
 
     def __init__(
         self,
@@ -107,19 +109,24 @@ class YooKassaSBPProvider(BaseSBPProvider):
         webhook_secret: str | None = None,
         timeout_seconds: float = 15.0,
     ) -> None:
-        self._shop_id = shop_id
-        self._secret_key = secret_key
+        self._client = YooKassaClient(
+            shop_id=shop_id,
+            secret_key=secret_key,
+            timeout_seconds=timeout_seconds,
+        )
+        self._shop_id = shop_id.strip()
+        self._secret_key_masked = mask_secret(secret_key)
         self._webhook_secret = webhook_secret
-        self._timeout = timeout_seconds
+
+    def __repr__(self) -> str:
+        return (
+            f"YooKassaSBPProvider(shop_id={self._shop_id!r}, "
+            f"secret_key={self._secret_key_masked!r})"
+        )
 
     @staticmethod
     def _map_status(raw_status: str) -> str:
-        normalized = raw_status.strip().lower()
-        if normalized == "succeeded":
-            return "paid"
-        if normalized == "canceled":
-            return "canceled"
-        return "pending"
+        return YooKassaClient.map_status(raw_status)
 
     async def create_payment(
         self,
@@ -128,66 +135,21 @@ class YooKassaSBPProvider(BaseSBPProvider):
         description: str,
         return_url: str,
     ) -> SBPCreateResult:
-        payload: dict[str, Any] = {
-            "amount": {
-                "value": f"{amount_rub:.2f}",
-                "currency": "RUB",
-            },
-            "payment_method_data": {
-                "type": "sbp",
-            },
-            "confirmation": {
-                "type": "redirect",
-                "return_url": return_url,
-            },
-            "capture": True,
-            "description": description[:128],
-            "metadata": {
-                "order_id": str(order_id),
-            },
-        }
-        headers = {
-            "Idempotence-Key": f"paybot-sbp-{order_id}",
-            "Content-Type": "application/json",
-        }
-
-        async with httpx.AsyncClient(
-            auth=(self._shop_id, self._secret_key),
-            timeout=self._timeout,
-        ) as client:
-            resp = await client.post(self._BASE_URL, json=payload, headers=headers)
-            if resp.status_code >= 400:
-                raise SBPProviderError(
-                    f"YooKassa create_payment failed ({resp.status_code}): {resp.text}"
-                )
-            data = resp.json()
-
-        external_id = str(data.get("id") or "")
-        confirmation = data.get("confirmation") or {}
-        payment_url = str(confirmation.get("confirmation_url") or "")
-        if not external_id or not payment_url:
-            raise SBPProviderError("YooKassa response missing id or confirmation_url.")
-
+        payment_id, payment_url = await self._client.create_sbp_payment(
+            amount_rub=amount_rub,
+            description=description,
+            return_url=return_url,
+            metadata={"order_id": str(order_id)},
+        )
         return SBPCreateResult(
-            external_id=external_id,
+            external_id=payment_id,
             payment_url=payment_url,
-            status=self._map_status(str(data.get("status") or "pending")),
+            status="pending",
         )
 
     async def check_status(self, external_id: str) -> str:
-        url = f"{self._BASE_URL}/{external_id}"
-        async with httpx.AsyncClient(
-            auth=(self._shop_id, self._secret_key),
-            timeout=self._timeout,
-        ) as client:
-            resp = await client.get(url)
-            if resp.status_code >= 400:
-                raise SBPProviderError(
-                    f"YooKassa check_status failed ({resp.status_code}): {resp.text}"
-                )
-            data = resp.json()
-
-        return self._map_status(str(data.get("status") or "pending"))
+        info = await self._client.get_payment(external_id)
+        return self._map_status(info.status)
 
     def verify_and_parse_webhook(
         self,
@@ -258,13 +220,16 @@ def _build_mock_provider(settings: Settings) -> BaseSBPProvider:
 
 
 def _build_yookassa_provider(settings: Settings) -> BaseSBPProvider:
-    if not settings.SBP_SHOP_ID or not settings.SBP_SECRET_KEY:
+    shop_id = settings.effective_platform_yookassa_shop_id
+    secret_key = settings.effective_platform_yookassa_secret_key
+    if not shop_id or not secret_key:
         raise SBPProviderError(
-            "SBP_SHOP_ID and SBP_SECRET_KEY must be configured for YooKassa."
+            "YOOKASSA_SHOP_ID / YOOKASSA_SECRET_KEY (или SBP_SHOP_ID / SBP_SECRET_KEY) "
+            "must be configured for YooKassa."
         )
     return YooKassaSBPProvider(
-        shop_id=settings.SBP_SHOP_ID,
-        secret_key=settings.SBP_SECRET_KEY,
+        shop_id=shop_id,
+        secret_key=secret_key,
         webhook_secret=settings.SBP_WEBHOOK_SECRET,
     )
 
