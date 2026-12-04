@@ -12,6 +12,7 @@ class CreateTariffStates(StatesGroup):
 
     waiting_for_name = State()
     waiting_for_price = State()
+    waiting_for_price_rub = State()
     waiting_for_duration = State()
 
 
@@ -22,10 +23,11 @@ class EditChannelStates(StatesGroup):
 
 
 class EditTariffStates(StatesGroup):
-    """FSM states for editing an existing tariff's name or price."""
+    """FSM states for editing an existing tariff's name or prices."""
 
     waiting_for_name = State()
     waiting_for_price = State()
+    waiting_for_price_rub = State()
 
 
 class GrantAccessStates(StatesGroup):
@@ -34,3 +36,9 @@ class GrantAccessStates(StatesGroup):
     waiting_for_user = State()
     waiting_for_tariff_or_days = State()
     waiting_for_custom_days = State()
+
+
+class AdminManageStates(StatesGroup):
+    """FSM states for adding a new platform administrator."""
+
+    waiting_for_admin_identifier = State()

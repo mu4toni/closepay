@@ -44,6 +44,24 @@ def format_datetime(dt: datetime | None) -> str:
     return dt.strftime("%d.%m.%Y %H:%M UTC")
 
 
+def format_tariff_prices(
+    price_stars: int | None,
+    price_rub: int | None = 0,
+    *,
+    include_sbp: bool = True,
+    include_stars: bool = True,
+) -> str:
+    """Format available tariff prices in RUB (SBP) and/or Telegram Stars."""
+    parts: list[str] = []
+    if include_sbp and price_rub is not None and price_rub > 0:
+        parts.append(f"{price_rub} ₽")
+    if include_stars and price_stars is not None and price_stars > 0:
+        parts.append(f"{price_stars} ⭐")
+    if not parts:
+        return "0 ⭐"
+    return " / ".join(parts)
+
+
 def build_channel_deeplink(bot_username: str, channel_id: int) -> str:
     """Build subscriber paywall deep link for a channel."""
     return f"https://t.me/{bot_username}?start=ch_{channel_id}"

@@ -15,24 +15,31 @@ from aiogram.types import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from bot.config import Settings
 from bot.database import requests as db
-from bot.database.models import SubscriptionStatus, Tariff
+from bot.database.models import Channel, PaymentProvider, PaymentStatus, SubscriptionStatus, Tariff
 from bot.keyboards import (
     BuyTariffCB,
+    CheckPaymentCB,
     MenuCB,
+    PayMethodCB,
     SubscriberChannelCB,
     SubscriberInviteCB,
     back_to_main_kb,
     invite_link_kb,
     invoice_pay_kb,
     my_subscriptions_kb,
+    payment_method_kb,
     renew_subscription_kb,
+    sbp_payment_kb,
     subscriber_tariffs_kb,
 )
+from bot.services import SBPProviderError, fulfill_paid_subscription, get_sbp_provider
 from bot.utils import (
     escape_html,
     format_datetime,
     format_duration,
+    format_tariff_prices,
     safe_answer_callback,
     safe_edit_text,
     utcnow,
@@ -68,11 +75,16 @@ def _parse_channel_deeplink(args: str | None) -> int | None:
     return int(raw_id)
 
 
+def _is_sbp_enabled(settings: Settings | None) -> bool:
+    return bool(settings is not None and settings.SBP_ENABLED)
+
+
 async def _build_paywall_view(
     session: AsyncSession,
     *,
     channel_id: int,
     user_id: int,
+    sbp_enabled: bool = False,
 ) -> tuple[str, list[Tariff] | None, bool]:
     channel = await db.get_channel_by_id(session, channel_id)
     if channel is None:
@@ -153,12 +165,23 @@ async def _build_paywall_view(
                 f"<b>{format_datetime(active_sub.expires_at)}</b>. "
                 "При оплате новый срок прибавится к текущему.</i>"
             )
-        parts.append(
-            "Вы можете получить новую ссылку для входа без повторной оплаты или "
-            "выбрать тариф для продления через <b>Telegram Stars (⭐)</b>:"
-        )
+        if sbp_enabled:
+            parts.append(
+                "Вы можете получить новую ссылку для входа без повторной оплаты или "
+                "выбрать тариф для продления (<b>СБП ₽</b> или <b>Telegram Stars ⭐</b>):"
+            )
+        else:
+            parts.append(
+                "Вы можете получить новую ссылку для входа без повторной оплаты или "
+                "выбрать тариф для продления через <b>Telegram Stars (⭐)</b>:"
+            )
     else:
-        parts.append("Выберите тариф для оплаты через <b>Telegram Stars (⭐)</b>:")
+        if sbp_enabled:
+            parts.append(
+                "Выберите тариф для оплаты через <b>СБП (₽)</b> или <b>Telegram Stars (⭐)</b>:"
+            )
+        else:
+            parts.append("Выберите тариф для оплаты через <b>Telegram Stars (⭐)</b>:")
 
     return "\n\n".join(parts), tariffs, has_active
 
@@ -174,6 +197,7 @@ async def cmd_start_deeplink(
     command: CommandObject,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     if message.from_user is None:
         return
@@ -194,10 +218,12 @@ async def cmd_start_deeplink(
         )
         return
 
+    sbp_enabled = _is_sbp_enabled(settings)
     text, tariffs, has_active = await _build_paywall_view(
         session,
         channel_id=channel_id,
         user_id=user.id,
+        sbp_enabled=sbp_enabled,
     )
     if tariffs is None:
         await message.answer(text, reply_markup=back_to_main_kb())
@@ -209,6 +235,7 @@ async def cmd_start_deeplink(
             channel_id,
             tariffs,
             has_active_subscription=has_active,
+            sbp_enabled=sbp_enabled,
         ),
     )
 
@@ -219,6 +246,7 @@ async def cb_open_channel_paywall(
     callback_data: SubscriberChannelCB,
     session: AsyncSession,
     state: FSMContext,
+    settings: Settings | None = None,
 ) -> None:
     await state.clear()
     user = await db.upsert_user(
@@ -228,16 +256,19 @@ async def cb_open_channel_paywall(
         full_name=callback.from_user.full_name,
     )
 
+    sbp_enabled = _is_sbp_enabled(settings)
     text, tariffs, has_active = await _build_paywall_view(
         session,
         channel_id=callback_data.channel_id,
         user_id=user.id,
+        sbp_enabled=sbp_enabled,
     )
     markup = (
         subscriber_tariffs_kb(
             callback_data.channel_id,
             tariffs,
             has_active_subscription=has_active,
+            sbp_enabled=sbp_enabled,
         )
         if tariffs is not None
         else back_to_main_kb()
@@ -393,8 +424,172 @@ async def cb_my_subscriptions(
 
 
 # ---------------------------------------------------------------------------
-# Scenario B.3: Telegram Stars (XTR) payment flow
+# Scenario B.3: Payment flow (SBP RUB & Telegram Stars XTR)
 # ---------------------------------------------------------------------------
+
+
+async def _send_stars_invoice(
+    callback: CallbackQuery,
+    *,
+    bot: Bot,
+    channel: Channel,
+    tariff: Tariff,
+) -> None:
+    stars_price = tariff.price_stars or 0
+    if stars_price <= 0:
+        await safe_answer_callback(
+            callback,
+            "Оплата через Telegram Stars для этого тарифа недоступна.",
+            show_alert=True,
+        )
+        return
+
+    duration_label = format_duration(tariff.duration_days)
+    invoice_title = f"Доступ: {channel.title}"[:32]
+    invoice_description = (
+        f"Тариф «{tariff.name}» ({duration_label}) для доступа к закрытому каналу «{channel.title}»."
+    )[:255]
+
+    try:
+        await bot.send_invoice(
+            chat_id=callback.from_user.id,
+            title=invoice_title,
+            description=invoice_description,
+            payload=_build_invoice_payload(channel.id, tariff.id),
+            provider_token="",
+            currency="XTR",
+            prices=[
+                LabeledPrice(
+                    label=tariff.name[:32],
+                    amount=stars_price,
+                )
+            ],
+            reply_markup=invoice_pay_kb(stars_price, channel.id),
+        )
+    except (TelegramBadRequest, TelegramForbiddenError) as exc:
+        logger.error(
+            "Failed to send Stars invoice (channel=%s, tariff=%s, user=%s): %s",
+            channel.id,
+            tariff.id,
+            callback.from_user.id,
+            exc,
+        )
+        await safe_answer_callback(
+            callback,
+            "Не удалось выставить счёт. Попробуйте позже.",
+            show_alert=True,
+        )
+        return
+
+    await safe_answer_callback(callback)
+
+
+async def _start_sbp_payment(
+    callback: CallbackQuery,
+    *,
+    bot: Bot,
+    session: AsyncSession,
+    channel: Channel,
+    tariff: Tariff,
+    settings: Settings | None,
+) -> None:
+    if not _is_sbp_enabled(settings) or settings is None:
+        await safe_answer_callback(
+            callback,
+            "Оплата по СБП сейчас отключена.",
+            show_alert=True,
+        )
+        return
+
+    rub_price = tariff.price_rub or 0
+    if rub_price <= 0:
+        await safe_answer_callback(
+            callback,
+            "Оплата по СБП для этого тарифа недоступна.",
+            show_alert=True,
+        )
+        return
+
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+
+    provider_name = settings.SBP_PROVIDER.strip().lower()
+    db_payment = await db.create_payment(
+        session,
+        user_id=user.id,
+        channel_id=channel.id,
+        tariff_id=tariff.id,
+        amount=rub_price,
+        provider=provider_name,
+        currency="RUB",
+        status=PaymentStatus.PENDING.value,
+    )
+
+    try:
+        provider = get_sbp_provider(settings)
+        return_url = settings.SBP_RETURN_URL
+        if not return_url:
+            bot_info = await bot.me()
+            return_url = (
+                f"https://t.me/{bot_info.username}"
+                if bot_info.username
+                else settings.WEBHOOK_URL
+            )
+        description = f"Подписка на канал «{channel.title}» — {tariff.name}"
+        created = await provider.create_payment(
+            order_id=db_payment.id,
+            amount_rub=rub_price,
+            description=description,
+            return_url=return_url,
+        )
+    except (SBPProviderError, Exception) as exc:
+        logger.error(
+            "Failed to create SBP payment (payment_id=%s, channel=%s, tariff=%s): %s",
+            db_payment.id,
+            channel.id,
+            tariff.id,
+            exc,
+        )
+        await db.update_payment_external_details(
+            session,
+            db_payment,
+            status=PaymentStatus.FAILED.value,
+        )
+        await safe_answer_callback(
+            callback,
+            "Не удалось создать платёж по СБП. Попробуйте позже или выберите другой способ.",
+            show_alert=True,
+        )
+        return
+
+    await db.update_payment_external_details(
+        session,
+        db_payment,
+        external_payment_id=created.external_id,
+        payment_url=created.payment_url,
+        status=created.status,
+    )
+
+    duration_label = format_duration(tariff.duration_days)
+    text = (
+        f"📱 <b>Оплата по СБП</b>\n\n"
+        f"📢 Канал: <b>{escape_html(channel.title)}</b>\n"
+        f"💳 Тариф: <b>{escape_html(tariff.name)}</b> ({duration_label})\n"
+        f"💰 К оплате: <b>{rub_price} ₽</b>\n\n"
+        "1. Нажмите <b>«🔗 Перейти к оплате по СБП»</b> и завершите платёж.\n"
+        "2. После оплаты вернитесь в бот и нажмите <b>«🔄 Я оплатил — проверить»</b>."
+    )
+    if isinstance(callback.message, Message):
+        await safe_edit_text(
+            callback.message,
+            text,
+            reply_markup=sbp_payment_kb(created.payment_url, db_payment.id, channel.id),
+        )
+    await safe_answer_callback(callback)
 
 
 @router.callback_query(BuyTariffCB.filter())
@@ -403,6 +598,7 @@ async def cb_buy_tariff(
     callback_data: BuyTariffCB,
     bot: Bot,
     session: AsyncSession,
+    settings: Settings | None = None,
 ) -> None:
     channel = await db.get_channel_by_id(session, callback_data.channel_id)
     if channel is None or not channel.is_active:
@@ -426,44 +622,245 @@ async def cb_buy_tariff(
         )
         return
 
-    duration_label = format_duration(tariff.duration_days)
-    invoice_title = f"Доступ: {channel.title}"[:32]
-    invoice_description = (
-        f"Тариф «{tariff.name}» ({duration_label}) для доступа к закрытому каналу «{channel.title}»."
-    )[:255]
+    sbp_available = _is_sbp_enabled(settings) and (tariff.price_rub or 0) > 0
+    stars_available = (tariff.price_stars or 0) > 0
 
-    try:
-        await bot.send_invoice(
-            chat_id=callback.from_user.id,
-            title=invoice_title,
-            description=invoice_description,
-            payload=_build_invoice_payload(channel.id, tariff.id),
-            provider_token="",
-            currency="XTR",
-            prices=[
-                LabeledPrice(
-                    label=tariff.name[:32],
-                    amount=tariff.price_stars,
-                )
-            ],
-            reply_markup=invoice_pay_kb(tariff.price_stars, channel.id),
+    if sbp_available and stars_available:
+        duration_label = format_duration(tariff.duration_days)
+        prices = format_tariff_prices(tariff.price_stars, tariff.price_rub)
+        text = (
+            f"💳 <b>Выберите способ оплаты</b>\n\n"
+            f"📢 Канал: <b>{escape_html(channel.title)}</b>\n"
+            f"🏷 Тариф: <b>{escape_html(tariff.name)}</b> ({duration_label})\n"
+            f"💰 Стоимость: <b>{prices}</b>"
         )
-    except (TelegramBadRequest, TelegramForbiddenError) as exc:
-        logger.error(
-            "Failed to send Stars invoice (channel=%s, tariff=%s, user=%s): %s",
-            channel.id,
-            tariff.id,
-            callback.from_user.id,
-            exc,
+        if isinstance(callback.message, Message):
+            await safe_edit_text(
+                callback.message,
+                text,
+                reply_markup=payment_method_kb(channel.id, tariff),
+            )
+        await safe_answer_callback(callback)
+        return
+
+    if sbp_available:
+        await _start_sbp_payment(
+            callback,
+            bot=bot,
+            session=session,
+            channel=channel,
+            tariff=tariff,
+            settings=settings,
         )
+        return
+
+    if stars_available:
+        await _send_stars_invoice(
+            callback,
+            bot=bot,
+            channel=channel,
+            tariff=tariff,
+        )
+        return
+
+    await safe_answer_callback(
+        callback,
+        "Для этого тарифа нет доступных способов оплаты.",
+        show_alert=True,
+    )
+
+
+@router.callback_query(PayMethodCB.filter())
+async def cb_select_payment_method(
+    callback: CallbackQuery,
+    callback_data: PayMethodCB,
+    bot: Bot,
+    session: AsyncSession,
+    settings: Settings | None = None,
+) -> None:
+    channel = await db.get_channel_by_id(session, callback_data.channel_id)
+    if channel is None or not channel.is_active:
         await safe_answer_callback(
             callback,
-            "Не удалось выставить счёт. Попробуйте позже.",
+            "Этот канал больше не доступен для подписки.",
             show_alert=True,
         )
         return
 
-    await safe_answer_callback(callback)
+    tariff = await db.get_tariff_by_id(
+        session,
+        callback_data.tariff_id,
+        channel_id=channel.id,
+    )
+    if tariff is None or not tariff.is_active:
+        await safe_answer_callback(
+            callback,
+            "Выбранный тариф больше не активен.",
+            show_alert=True,
+        )
+        return
+
+    if callback_data.method == "sbp":
+        await _start_sbp_payment(
+            callback,
+            bot=bot,
+            session=session,
+            channel=channel,
+            tariff=tariff,
+            settings=settings,
+        )
+        return
+
+    if callback_data.method == "stars":
+        await _send_stars_invoice(
+            callback,
+            bot=bot,
+            channel=channel,
+            tariff=tariff,
+        )
+        return
+
+    await safe_answer_callback(callback, "Неизвестный способ оплаты.", show_alert=True)
+
+
+@router.callback_query(CheckPaymentCB.filter())
+async def cb_check_sbp_payment(
+    callback: CallbackQuery,
+    callback_data: CheckPaymentCB,
+    bot: Bot,
+    session: AsyncSession,
+    settings: Settings | None = None,
+) -> None:
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    payment = await db.get_payment_by_id(session, callback_data.payment_id)
+    if payment is None or payment.user_id != user.id:
+        await safe_answer_callback(callback, "Платёж не найден.", show_alert=True)
+        return
+
+    if payment.status == PaymentStatus.PAID.value and payment.subscription_id is not None:
+        if isinstance(callback.message, Message):
+            await safe_edit_text(
+                callback.message,
+                "✅ <b>Оплата уже подтверждена!</b>\n\n"
+                "Ваша подписка активирована. Перейдите в раздел «Мои подписки», "
+                "чтобы получить ссылку для входа в канал.",
+                reply_markup=back_to_main_kb(),
+            )
+        await safe_answer_callback(callback, "Оплата уже подтверждена!")
+        return
+
+    if payment.status in {PaymentStatus.CANCELED.value, PaymentStatus.FAILED.value}:
+        await safe_answer_callback(
+            callback,
+            "Этот платёж был отменён или завершился ошибкой. Оформите новый заказ.",
+            show_alert=True,
+        )
+        return
+
+    if not payment.external_payment_id or not _is_sbp_enabled(settings) or settings is None:
+        await safe_answer_callback(
+            callback,
+            "Невозможно проверить статус платежа. Обратитесь в поддержку.",
+            show_alert=True,
+        )
+        return
+
+    try:
+        provider = get_sbp_provider(settings)
+        status_value = await provider.check_status(payment.external_payment_id)
+    except (SBPProviderError, Exception) as exc:
+        logger.error(
+            "Failed to check SBP payment status (payment_id=%s, ext_id=%s): %s",
+            payment.id,
+            payment.external_payment_id,
+            exc,
+        )
+        await safe_answer_callback(
+            callback,
+            "Не удалось проверить статус оплаты. Попробуйте ещё раз через пару секунд.",
+            show_alert=True,
+        )
+        return
+
+    if status_value == PaymentStatus.PAID.value:
+        fulfillment = await fulfill_paid_subscription(
+            bot=bot,
+            session=session,
+            payment=payment,
+            notify_user=False,
+        )
+        channel = payment.channel or await db.get_channel_by_id(session, payment.channel_id)
+        tariff = payment.tariff or await db.get_tariff_by_id(
+            session,
+            payment.tariff_id,
+            channel_id=payment.channel_id,
+        )
+        channel_title = escape_html(channel.title) if channel else f"Канал #{payment.channel_id}"
+        tariff_name = escape_html(tariff.name) if tariff else f"Тариф #{payment.tariff_id}"
+        action_word = "продлена" if fulfillment.is_extended else "оформлена"
+        expiry_line = (
+            "♾ <b>Срок доступа:</b> Навсегда"
+            if fulfillment.subscription.expires_at is None
+            else f"📅 <b>Доступ активен до:</b> {format_datetime(fulfillment.subscription.expires_at)}"
+        )
+
+        if fulfillment.invite_url is None:
+            text = (
+                f"✅ <b>Оплата прошла успешно!</b> Подписка на канал "
+                f"<b>{channel_title}</b> {action_word}.\n"
+                f"{expiry_line}\n\n"
+                "⚠️ Однако бот не смог создать пригласительную ссылку (возможно, у него "
+                "отозвали права администратора в канале). Пожалуйста, свяжитесь с владельцем "
+                "канала и сообщите ID платежа:\n"
+                f"<code>{escape_html(payment.external_payment_id)}</code>"
+            )
+            markup = back_to_main_kb()
+        else:
+            text = (
+                f"✅ <b>Оплата по СБП прошла успешно!</b>\n\n"
+                f"📢 Канал: <b>{channel_title}</b>\n"
+                f"💳 Тариф: <b>{tariff_name}</b> ({payment.amount} ₽)\n"
+                f"📌 Статус: подписка {action_word}\n"
+                f"{expiry_line}\n\n"
+                "👇 Нажмите кнопку ниже, чтобы перейти в канал. "
+                "<i>Ссылка одноразовая и действует только для одного входа.</i>"
+            )
+            markup = invite_link_kb(fulfillment.invite_url)
+
+        if isinstance(callback.message, Message):
+            await safe_edit_text(callback.message, text, reply_markup=markup)
+        await safe_answer_callback(callback, "Оплата подтверждена!")
+        return
+
+    if status_value in {PaymentStatus.CANCELED.value, PaymentStatus.FAILED.value}:
+        await db.update_payment_external_details(
+            session,
+            payment,
+            status=status_value,
+        )
+        if isinstance(callback.message, Message):
+            await safe_edit_text(
+                callback.message,
+                "❌ <b>Платёж по СБП был отменён или не завершён.</b>\n\n"
+                "Вы можете выбрать тариф и попробовать оплатить снова:",
+                reply_markup=renew_subscription_kb(
+                    payment.channel_id,
+                    button_text="🔄 Выбрать тариф снова",
+                ),
+            )
+        await safe_answer_callback(callback, "Платёж отменён.", show_alert=True)
+        return
+
+    await safe_answer_callback(
+        callback,
+        "⏳ Платёж ещё не поступил. Завершите оплату и нажмите «Проверить» снова.",
+        show_alert=True,
+    )
 
 
 @router.pre_checkout_query()
@@ -568,45 +965,33 @@ async def process_successful_payment(
         )
         return
 
-    subscription, is_extended = await db.create_or_extend_subscription(
-        session,
-        user_id=user.id,
-        channel_id=channel.id,
-        tariff=tariff,
-    )
-
-    await db.create_payment(
+    db_payment = await db.create_payment(
         session,
         user_id=user.id,
         channel_id=channel.id,
         tariff_id=tariff.id,
-        subscription_id=subscription.id,
-        amount_stars=payment.total_amount,
+        amount=payment.total_amount,
+        provider=PaymentProvider.STARS.value,
         currency=payment.currency or "XTR",
-        telegram_payment_charge_id=charge_id,
+        status=PaymentStatus.PENDING.value,
+        external_payment_id=charge_id,
     )
 
-    action_word = "продлена" if is_extended else "оформлена"
+    fulfillment = await fulfill_paid_subscription(
+        bot=bot,
+        session=session,
+        payment=db_payment,
+        notify_user=False,
+    )
+
+    action_word = "продлена" if fulfillment.is_extended else "оформлена"
     expiry_line = (
         "♾ <b>Срок доступа:</b> Навсегда"
-        if subscription.expires_at is None
-        else f"📅 <b>Доступ активен до:</b> {format_datetime(subscription.expires_at)}"
+        if fulfillment.subscription.expires_at is None
+        else f"📅 <b>Доступ активен до:</b> {format_datetime(fulfillment.subscription.expires_at)}"
     )
 
-    try:
-        invite_link = await bot.create_chat_invite_link(
-            chat_id=channel.tg_channel_id,
-            member_limit=1,
-            name=f"Sub #{subscription.id}"[:32],
-        )
-    except (TelegramForbiddenError, TelegramBadRequest, TelegramAPIError) as exc:
-        logger.error(
-            "Failed to create invite link for channel=%s (tg_id=%s) after payment %s: %s",
-            channel.id,
-            channel.tg_channel_id,
-            payment.telegram_payment_charge_id,
-            exc,
-        )
+    if fulfillment.invite_url is None:
         await message.answer(
             f"✅ <b>Оплата прошла успешно!</b> Подписка на канал "
             f"<b>{escape_html(channel.title)}</b> {action_word}.\n"
@@ -627,7 +1012,7 @@ async def process_successful_payment(
         f"{expiry_line}\n\n"
         "👇 Нажмите кнопку ниже, чтобы перейти в канал. "
         "<i>Ссылка одноразовая и действует только для одного входа.</i>",
-        reply_markup=invite_link_kb(invite_link.invite_link),
+        reply_markup=invite_link_kb(fulfillment.invite_url),
     )
 
 

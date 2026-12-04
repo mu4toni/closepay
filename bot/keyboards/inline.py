@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from collections.abc import Collection
+
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from bot.database.models import Channel, Subscription, SubscriptionStatus, Tariff
+from bot.database.models import Channel, Subscription, SubscriptionStatus, Tariff, User
 from bot.keyboards.callbacks import (
     BuyTariffCB,
+    CheckPaymentCB,
     GrantAccessActionCB,
     GrantAccessDaysCB,
     GrantAccessTariffCB,
@@ -13,15 +16,16 @@ from bot.keyboards.callbacks import (
     OwnerChannelCB,
     OwnerSubscribersCB,
     OwnerTariffCB,
+    PayMethodCB,
     SubscriberChannelCB,
     SubscriberInviteCB,
     SuperAdminCB,
     TariffDurationCB,
 )
-from bot.utils.formatting import format_duration, utcnow
+from bot.utils.formatting import format_duration, format_tariff_prices, utcnow
 
 
-def main_menu_kb() -> InlineKeyboardMarkup:
+def main_menu_kb(*, is_admin: bool = False) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(
         text="➕ Подключить канал",
@@ -35,6 +39,11 @@ def main_menu_kb() -> InlineKeyboardMarkup:
         text="🎫 Мои подписки",
         callback_data=MenuCB(action="my_subscriptions"),
     )
+    if is_admin:
+        builder.button(
+            text="🛡 Админ-панель",
+            callback_data=MenuCB(action="admin_panel"),
+        )
     builder.adjust(1)
     return builder.as_markup()
 
@@ -99,10 +108,11 @@ def channel_card_kb(channel: Channel, tariffs: list[Tariff]) -> InlineKeyboardMa
     for tariff in tariffs:
         status_icon = "✅" if tariff.is_active else "⏸"
         duration = format_duration(tariff.duration_days)
+        prices = format_tariff_prices(tariff.price_stars, tariff.price_rub)
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"{status_icon} {tariff.name[:24]} ({duration}) — {tariff.price_stars} ⭐",
+                    text=f"{status_icon} {tariff.name[:20]} — {prices} ({duration})",
                     callback_data=OwnerTariffCB(
                         action="view",
                         channel_id=channel.id,
@@ -209,10 +219,20 @@ def tariff_card_kb(
                     tariff_id=tariff.id,
                 ).pack(),
             ),
+        ],
+        [
             InlineKeyboardButton(
-                text="⭐ Цена",
+                text="⭐ Цена (Stars)",
                 callback_data=OwnerTariffCB(
                     action="edit_price",
+                    channel_id=channel_id,
+                    tariff_id=tariff.id,
+                ).pack(),
+            ),
+            InlineKeyboardButton(
+                text="₽ Цена (СБП)",
+                callback_data=OwnerTariffCB(
+                    action="edit_price_rub",
                     channel_id=channel_id,
                     tariff_id=tariff.id,
                 ).pack(),
@@ -355,10 +375,11 @@ def grant_access_options_kb(
     for tariff in tariffs:
         status_icon = "✅" if tariff.is_active else "⏸"
         duration = format_duration(tariff.duration_days)
+        prices = format_tariff_prices(tariff.price_stars, tariff.price_rub)
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"{status_icon} {tariff.name[:24]} ({duration}) — {tariff.price_stars} ⭐",
+                    text=f"{status_icon} {tariff.name[:20]} — {prices} ({duration})",
                     callback_data=GrantAccessTariffCB(
                         channel_id=channel_id,
                         tariff_id=tariff.id,
@@ -429,6 +450,7 @@ def subscriber_tariffs_kb(
     tariffs: list[Tariff],
     *,
     has_active_subscription: bool = False,
+    sbp_enabled: bool = False,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     if has_active_subscription:
@@ -437,9 +459,19 @@ def subscriber_tariffs_kb(
             callback_data=SubscriberInviteCB(channel_id=channel_id),
         )
     for tariff in tariffs:
+        has_sbp = sbp_enabled and (tariff.price_rub or 0) > 0
+        has_stars = (tariff.price_stars or 0) > 0
+        if not has_sbp and not has_stars:
+            continue
         duration = format_duration(tariff.duration_days)
+        prices = format_tariff_prices(
+            tariff.price_stars,
+            tariff.price_rub,
+            include_sbp=sbp_enabled,
+            include_stars=True,
+        )
         builder.button(
-            text=f"⭐ {tariff.name[:26]} ({duration}) — {tariff.price_stars} XTR",
+            text=f"💳 {tariff.name[:22]} — {prices} ({duration})",
             callback_data=BuyTariffCB(channel_id=channel_id, tariff_id=tariff.id),
         )
     if has_active_subscription:
@@ -449,6 +481,63 @@ def subscriber_tariffs_kb(
         )
     builder.adjust(1)
     return builder.as_markup()
+
+
+def payment_method_kb(channel_id: int, tariff: Tariff) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    if (tariff.price_rub or 0) > 0:
+        builder.button(
+            text=f"📱 Оплатить по СБП ({tariff.price_rub} ₽)",
+            callback_data=PayMethodCB(
+                channel_id=channel_id,
+                tariff_id=tariff.id,
+                method="sbp",
+            ),
+        )
+    if (tariff.price_stars or 0) > 0:
+        builder.button(
+            text=f"⭐ Оплатить Stars ({tariff.price_stars} XTR)",
+            callback_data=PayMethodCB(
+                channel_id=channel_id,
+                tariff_id=tariff.id,
+                method="stars",
+            ),
+        )
+    builder.button(
+        text="⬅️ Назад к тарифам",
+        callback_data=SubscriberChannelCB(channel_id=channel_id),
+    )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def sbp_payment_kb(
+    payment_url: str,
+    payment_id: int,
+    channel_id: int,
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔗 Перейти к оплате по СБП",
+                    url=payment_url,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔄 Я оплатил — проверить",
+                    callback_data=CheckPaymentCB(payment_id=payment_id).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ К выбору тарифов",
+                    callback_data=SubscriberChannelCB(channel_id=channel_id).pack(),
+                )
+            ],
+        ]
+    )
 
 
 def invoice_pay_kb(price_stars: int, channel_id: int) -> InlineKeyboardMarkup:
@@ -520,15 +609,24 @@ def my_subscriptions_kb(subscriptions: list[Subscription]) -> InlineKeyboardMark
     return builder.as_markup()
 
 
-def super_admin_kb() -> InlineKeyboardMarkup:
+def super_admin_kb(*, is_root: bool = False) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(
-        text="🔄 Запустить проверку подписок сейчас",
-        callback_data=SuperAdminCB(action="run_check"),
+        text="📊 Статистика платформы",
+        callback_data=SuperAdminCB(action="stats"),
     )
     builder.button(
-        text="📊 Обновить сводку",
-        callback_data=SuperAdminCB(action="refresh"),
+        text="📢 Каналы платформы",
+        callback_data=SuperAdminCB(action="channels", target_id=0),
+    )
+    if is_root:
+        builder.button(
+            text="👮 Админы",
+            callback_data=SuperAdminCB(action="admins"),
+        )
+    builder.button(
+        text="🔄 Проверить подписки сейчас",
+        callback_data=SuperAdminCB(action="run_check"),
     )
     builder.button(
         text="🏠 Главное меню",
@@ -536,3 +634,119 @@ def super_admin_kb() -> InlineKeyboardMarkup:
     )
     builder.adjust(1)
     return builder.as_markup()
+
+
+def super_admin_stats_kb() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="🔄 Обновить статистику",
+        callback_data=SuperAdminCB(action="stats"),
+    )
+    builder.button(
+        text="⬅️ Назад в админ-панель",
+        callback_data=MenuCB(action="admin_panel"),
+    )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def super_admin_channels_kb(
+    channels: list[Channel],
+    *,
+    offset: int,
+    total_count: int,
+    page_size: int = 20,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for ch in channels:
+        action_label = "⏸ Приостановить" if ch.is_active else "▶️ Включить"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{action_label}: {ch.title[:26]}",
+                    callback_data=SuperAdminCB(
+                        action="toggle_channel",
+                        target_id=ch.id,
+                    ).pack(),
+                )
+            ]
+        )
+
+    nav_row: list[InlineKeyboardButton] = []
+    if offset > 0:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="⬅️ Пред.",
+                callback_data=SuperAdminCB(
+                    action="channels",
+                    target_id=max(0, offset - page_size),
+                ).pack(),
+            )
+        )
+    if offset + page_size < total_count:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="След. ➡️",
+                callback_data=SuperAdminCB(
+                    action="channels",
+                    target_id=offset + page_size,
+                ).pack(),
+            )
+        )
+    if nav_row:
+        rows.append(nav_row)
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⬅️ Назад в админ-панель",
+                callback_data=MenuCB(action="admin_panel").pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def super_admin_admins_kb(
+    admins: list[User],
+    root_admin_ids: Collection[int],
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="➕ Добавить админа",
+                callback_data=SuperAdminCB(action="add_admin").pack(),
+            )
+        ]
+    ]
+
+    root_set = set(root_admin_ids)
+    for admin_user in admins:
+        if admin_user.telegram_id in root_set:
+            continue
+        label = (
+            f"@{admin_user.username}"
+            if admin_user.username
+            else f"{admin_user.full_name[:20]} ({admin_user.telegram_id})"
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"❌ Снять права: {label}",
+                    callback_data=SuperAdminCB(
+                        action="remove_admin",
+                        target_id=admin_user.telegram_id,
+                    ).pack(),
+                )
+            ]
+        )
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⬅️ Назад в админ-панель",
+                callback_data=MenuCB(action="admin_panel").pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)

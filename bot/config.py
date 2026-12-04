@@ -46,6 +46,30 @@ class Settings(BaseSettings):
         min_length=8,
         description="Bearer token sent by Vercel Cron in Authorization header",
     )
+    SBP_ENABLED: bool = Field(
+        default=False,
+        description="Enable SBP (RUB) payments alongside Telegram Stars",
+    )
+    SBP_PROVIDER: str = Field(
+        default="mock",
+        description="SBP payment provider identifier (mock, yookassa, tinkoff, robokassa, etc.)",
+    )
+    SBP_SHOP_ID: str | None = Field(
+        default=None,
+        description="Merchant/Shop ID for the configured SBP payment gateway",
+    )
+    SBP_SECRET_KEY: str | None = Field(
+        default=None,
+        description="API secret key for the configured SBP payment gateway",
+    )
+    SBP_WEBHOOK_SECRET: str | None = Field(
+        default=None,
+        description="Secret used to verify incoming SBP payment webhooks",
+    )
+    SBP_RETURN_URL: str | None = Field(
+        default=None,
+        description="Optional return URL after SBP payment redirect",
+    )
 
     @field_validator("ADMIN_IDS", mode="before")
     @classmethod

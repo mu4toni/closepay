@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -11,6 +13,7 @@ from sqlalchemy.orm import joinedload, selectinload
 from bot.database.models import (
     Channel,
     Payment,
+    PaymentProvider,
     PaymentStatus,
     Subscription,
     SubscriptionStatus,
@@ -24,11 +27,12 @@ from bot.utils.formatting import utcnow
 class TariffStat:
     tariff_id: int
     name: str
-    price_stars: int
+    price_stars: int | None
     duration_days: int
     is_active: bool
     active_subscribers: int
     total_subscriptions: int
+    price_rub: int | None = None
 
 
 @dataclass(slots=True)
@@ -41,6 +45,8 @@ class ChannelStats:
     tariffs: list[TariffStat]
     total_revenue_stars: int = 0
     revenue_30d_stars: int = 0
+    total_revenue_rub: int = 0
+    revenue_30d_rub: int = 0
 
 
 @dataclass(slots=True)
@@ -51,6 +57,8 @@ class PlatformStats:
     active_subscriptions: int
     total_revenue_stars: int = 0
     revenue_30d_stars: int = 0
+    total_revenue_rub: int = 0
+    revenue_30d_rub: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -80,6 +88,59 @@ async def get_user_by_username(session: AsyncSession, username: str) -> User | N
         .limit(1)
     )
     return await session.scalar(stmt)
+
+
+async def is_user_admin(
+    session: AsyncSession,
+    telegram_id: int,
+    root_admin_ids: Collection[int],
+) -> bool:
+    """Return True if user is a root admin in ADMIN_IDS or has ``is_admin=True`` in DB."""
+    if telegram_id in root_admin_ids:
+        return True
+    user = await get_user_by_telegram_id(session, telegram_id)
+    return bool(user is not None and user.is_admin)
+
+
+async def get_admin_users(
+    session: AsyncSession,
+    root_admin_ids: Collection[int],
+) -> list[User]:
+    """Return all users with ``is_admin=True`` or ``telegram_id`` in ``root_admin_ids``."""
+    root_ids = list(root_admin_ids)
+    condition = (
+        or_(User.is_admin.is_(True), User.telegram_id.in_(root_ids))
+        if root_ids
+        else User.is_admin.is_(True)
+    )
+    stmt = select(User).where(condition).order_by(User.id.asc())
+    result = await session.scalars(stmt)
+    return list(result.all())
+
+
+async def set_user_admin_status(
+    session: AsyncSession,
+    identifier: str,
+    is_admin: bool,
+) -> User | None:
+    """Find user by numeric telegram_id or @username (case-insensitive) and update ``is_admin``."""
+    cleaned = identifier.strip()
+    if not cleaned:
+        return None
+
+    user: User | None = None
+    if cleaned.isdigit():
+        user = await get_user_by_telegram_id(session, int(cleaned))
+    else:
+        user = await get_user_by_username(session, cleaned)
+
+    if user is None:
+        return None
+
+    user.is_admin = is_admin
+    await session.commit()
+    await session.refresh(user)
+    return user
 
 
 async def upsert_user(
@@ -172,6 +233,29 @@ async def get_owner_channels(session: AsyncSession, owner_id: int) -> list[Chann
     return list(result.all())
 
 
+async def get_all_channels(
+    session: AsyncSession,
+    *,
+    limit: int = 20,
+    offset: int = 0,
+) -> list[Channel]:
+    """Fetch channels across the platform with owner relation preloaded."""
+    stmt = (
+        select(Channel)
+        .options(joinedload(Channel.owner))
+        .order_by(Channel.id.desc())
+        .offset(max(0, offset))
+        .limit(max(1, limit))
+    )
+    result = await session.scalars(stmt)
+    return list(result.all())
+
+
+async def count_all_channels(session: AsyncSession) -> int:
+    """Count total number of channels on the platform."""
+    return int((await session.scalar(select(func.count(Channel.id)))) or 0)
+
+
 async def create_channel(
     session: AsyncSession,
     *,
@@ -223,13 +307,15 @@ async def create_tariff(
     *,
     channel_id: int,
     name: str,
-    price_stars: int,
+    price_stars: int | None = None,
+    price_rub: int | None = None,
     duration_days: int,
 ) -> Tariff:
     tariff = Tariff(
         channel_id=channel_id,
         name=name,
-        price_stars=price_stars,
+        price_stars=price_stars if price_stars and price_stars > 0 else None,
+        price_rub=price_rub if price_rub and price_rub > 0 else None,
         duration_days=duration_days,
         is_active=True,
     )
@@ -278,12 +364,15 @@ async def update_tariff(
     *,
     name: str | None = None,
     price_stars: int | None = None,
+    price_rub: int | None = None,
 ) -> Tariff:
-    """Update mutable tariff attributes (name and/or Stars price)."""
+    """Update mutable tariff attributes (name, Stars price, and/or RUB price)."""
     if name is not None:
         tariff.name = name
     if price_stars is not None:
-        tariff.price_stars = price_stars
+        tariff.price_stars = price_stars if price_stars > 0 else None
+    if price_rub is not None:
+        tariff.price_rub = price_rub if price_rub > 0 else None
     await session.commit()
     await session.refresh(tariff)
     return tariff
@@ -558,6 +647,7 @@ async def get_channel_stats(session: AsyncSession, channel_id: int) -> ChannelSt
             Tariff.id,
             Tariff.name,
             Tariff.price_stars,
+            Tariff.price_rub,
             Tariff.duration_days,
             Tariff.is_active,
             func.count(Subscription.id).label("total_subs"),
@@ -575,10 +665,11 @@ async def get_channel_stats(session: AsyncSession, channel_id: int) -> ChannelSt
             Tariff.id,
             Tariff.name,
             Tariff.price_stars,
+            Tariff.price_rub,
             Tariff.duration_days,
             Tariff.is_active,
         )
-        .order_by(Tariff.price_stars.asc(), Tariff.id.asc())
+        .order_by(Tariff.price_stars.asc(), Tariff.price_rub.asc(), Tariff.id.asc())
     )
 
     tariff_rows = (await session.execute(tariffs_stmt)).all()
@@ -587,6 +678,7 @@ async def get_channel_stats(session: AsyncSession, channel_id: int) -> ChannelSt
             tariff_id=row.id,
             name=row.name,
             price_stars=row.price_stars,
+            price_rub=row.price_rub,
             duration_days=row.duration_days,
             is_active=row.is_active,
             active_subscribers=int(row.active_subs or 0),
@@ -597,20 +689,51 @@ async def get_channel_stats(session: AsyncSession, channel_id: int) -> ChannelSt
 
     revenue_30d_since = now - timedelta(days=30)
     revenue_stmt = select(
-        func.coalesce(func.sum(Payment.amount_stars), 0).label("total_revenue"),
+        func.coalesce(
+            func.sum(
+                case((Payment.currency == "XTR", Payment.amount), else_=0)
+            ),
+            0,
+        ).label("total_revenue_stars"),
         func.coalesce(
             func.sum(
                 case(
-                    (Payment.created_at >= revenue_30d_since, Payment.amount_stars),
+                    (
+                        and_(
+                            Payment.currency == "XTR",
+                            Payment.created_at >= revenue_30d_since,
+                        ),
+                        Payment.amount,
+                    ),
                     else_=0,
                 )
             ),
             0,
-        ).label("revenue_30d"),
+        ).label("revenue_30d_stars"),
+        func.coalesce(
+            func.sum(
+                case((Payment.currency == "RUB", Payment.amount), else_=0)
+            ),
+            0,
+        ).label("total_revenue_rub"),
+        func.coalesce(
+            func.sum(
+                case(
+                    (
+                        and_(
+                            Payment.currency == "RUB",
+                            Payment.created_at >= revenue_30d_since,
+                        ),
+                        Payment.amount,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        ).label("revenue_30d_rub"),
     ).where(
         Payment.channel_id == channel_id,
         Payment.status == PaymentStatus.PAID.value,
-        Payment.currency == "XTR",
     )
 
     revenue_row = (await session.execute(revenue_stmt)).one()
@@ -622,12 +745,14 @@ async def get_channel_stats(session: AsyncSession, channel_id: int) -> ChannelSt
         expired_subscriptions=int(summary_row.expired or 0),
         total_subscriptions=int(summary_row.total or 0),
         tariffs=tariff_stats,
-        total_revenue_stars=int(revenue_row.total_revenue or 0),
-        revenue_30d_stars=int(revenue_row.revenue_30d or 0),
+        total_revenue_stars=int(revenue_row.total_revenue_stars or 0),
+        revenue_30d_stars=int(revenue_row.revenue_30d_stars or 0),
+        total_revenue_rub=int(revenue_row.total_revenue_rub or 0),
+        revenue_30d_rub=int(revenue_row.revenue_30d_rub or 0),
     )
 
 
-async def get_platform_stats(session: AsyncSession) -> PlatformStats:
+async def get_platform_stats(session: AsyncSession) -> dict[str, int]:
     """Aggregate platform-wide metrics for the super-admin /admin panel."""
     now = utcnow()
     revenue_30d_since = now - timedelta(days=30)
@@ -646,46 +771,89 @@ async def get_platform_stats(session: AsyncSession) -> PlatformStats:
         )
     ).one()
 
-    active_subscriptions = int(
-        (
-            await session.scalar(
-                select(func.count(Subscription.id)).where(
-                    Subscription.status == SubscriptionStatus.ACTIVE.value,
-                    or_(Subscription.expires_at.is_(None), Subscription.expires_at > now),
-                )
-            )
-        )
-        or 0
+    active_cond = and_(
+        Subscription.status == SubscriptionStatus.ACTIVE.value,
+        or_(Subscription.expires_at.is_(None), Subscription.expires_at > now),
     )
-
-    revenue_row = (
+    subs_row = (
         await session.execute(
             select(
-                func.coalesce(func.sum(Payment.amount_stars), 0).label("total_revenue"),
+                func.coalesce(func.sum(case((active_cond, 1), else_=0)), 0).label("active"),
                 func.coalesce(
                     func.sum(
                         case(
-                            (Payment.created_at >= revenue_30d_since, Payment.amount_stars),
+                            (Subscription.status == SubscriptionStatus.EXPIRED.value, 1),
                             else_=0,
                         )
                     ),
                     0,
-                ).label("revenue_30d"),
-            ).where(
-                Payment.status == PaymentStatus.PAID.value,
-                Payment.currency == "XTR",
+                ).label("expired"),
             )
         )
     ).one()
 
-    return PlatformStats(
-        total_users=total_users,
-        total_channels=int(channels_row.total or 0),
-        active_channels=int(channels_row.active or 0),
-        active_subscriptions=active_subscriptions,
-        total_revenue_stars=int(revenue_row.total_revenue or 0),
-        revenue_30d_stars=int(revenue_row.revenue_30d or 0),
-    )
+    revenue_row = (
+        await session.execute(
+            select(
+                func.coalesce(
+                    func.sum(
+                        case((Payment.currency == "XTR", Payment.amount), else_=0)
+                    ),
+                    0,
+                ).label("total_revenue_stars"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    Payment.currency == "XTR",
+                                    Payment.created_at >= revenue_30d_since,
+                                ),
+                                Payment.amount,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("revenue_30d_stars"),
+                func.coalesce(
+                    func.sum(
+                        case((Payment.currency == "RUB", Payment.amount), else_=0)
+                    ),
+                    0,
+                ).label("total_revenue_rub"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    Payment.currency == "RUB",
+                                    Payment.created_at >= revenue_30d_since,
+                                ),
+                                Payment.amount,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("revenue_30d_rub"),
+            ).where(
+                Payment.status == PaymentStatus.PAID.value,
+            )
+        )
+    ).one()
+
+    return {
+        "total_users": total_users,
+        "total_channels": int(channels_row.total or 0),
+        "active_channels": int(channels_row.active or 0),
+        "active_subscriptions": int(subs_row.active or 0),
+        "expired_subscriptions": int(subs_row.expired or 0),
+        "total_revenue_stars": int(revenue_row.total_revenue_stars or 0),
+        "revenue_30d_stars": int(revenue_row.revenue_30d_stars or 0),
+        "total_revenue_rub": int(revenue_row.total_revenue_rub or 0),
+        "revenue_30d_rub": int(revenue_row.revenue_30d_rub or 0),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -693,13 +861,41 @@ async def get_platform_stats(session: AsyncSession) -> PlatformStats:
 # ---------------------------------------------------------------------------
 
 
+async def get_payment_by_id(session: AsyncSession, payment_id: int) -> Payment | None:
+    """Look up a payment by its primary key ID with related user/channel/tariff."""
+    stmt = (
+        select(Payment)
+        .options(
+            joinedload(Payment.user),
+            joinedload(Payment.channel),
+            joinedload(Payment.tariff),
+        )
+        .where(Payment.id == payment_id)
+    )
+    return await session.scalar(stmt)
+
+
 async def get_payment_by_charge_id(
     session: AsyncSession,
     telegram_payment_charge_id: str,
 ) -> Payment | None:
-    """Look up an existing payment by Telegram's unique payment charge ID."""
-    stmt = select(Payment).where(
-        Payment.telegram_payment_charge_id == telegram_payment_charge_id
+    """Look up an existing payment by Telegram's payment charge ID."""
+    return await get_payment_by_external_id(session, telegram_payment_charge_id)
+
+
+async def get_payment_by_external_id(
+    session: AsyncSession,
+    external_payment_id: str,
+) -> Payment | None:
+    """Look up an existing payment by external provider payment ID or charge ID."""
+    stmt = (
+        select(Payment)
+        .options(
+            joinedload(Payment.user),
+            joinedload(Payment.channel),
+            joinedload(Payment.tariff),
+        )
+        .where(Payment.external_payment_id == external_payment_id)
     )
     return await session.scalar(stmt)
 
@@ -710,26 +906,34 @@ async def create_payment(
     user_id: int,
     channel_id: int,
     tariff_id: int,
-    amount_stars: int,
-    telegram_payment_charge_id: str,
+    amount: int,
+    external_payment_id: str | None = None,
+    payment_url: str | None = None,
     subscription_id: int | None = None,
+    provider: str = PaymentProvider.STARS.value,
     currency: str = "XTR",
-    status: str = PaymentStatus.PAID.value,
+    status: str = PaymentStatus.PENDING.value,
+    paid_at: datetime | None = None,
 ) -> Payment:
-    """Create a Telegram Stars payment record idempotently by charge ID."""
-    existing = await get_payment_by_charge_id(session, telegram_payment_charge_id)
+    """Create a payment record idempotently by ``external_payment_id``."""
+    ext_id = external_payment_id or f"pending:{uuid.uuid4().hex}"
+    existing = await get_payment_by_external_id(session, ext_id)
     if existing is not None:
         return existing
 
+    resolved_paid_at = paid_at or (utcnow() if status == PaymentStatus.PAID.value else None)
     payment = Payment(
         user_id=user_id,
         channel_id=channel_id,
         tariff_id=tariff_id,
         subscription_id=subscription_id,
-        amount_stars=amount_stars,
+        provider=provider,
         currency=currency,
-        telegram_payment_charge_id=telegram_payment_charge_id,
+        amount=amount,
+        external_payment_id=ext_id,
+        payment_url=payment_url,
         status=status,
+        paid_at=resolved_paid_at,
     )
     try:
         session.add(payment)
@@ -738,10 +942,76 @@ async def create_payment(
         return payment
     except IntegrityError:
         await session.rollback()
-        existing = await get_payment_by_charge_id(session, telegram_payment_charge_id)
+        existing = await get_payment_by_external_id(session, ext_id)
         if existing is None:
             raise
         return existing
+
+
+async def update_payment_external_details(
+    session: AsyncSession,
+    payment: Payment,
+    *,
+    external_payment_id: str | None = None,
+    payment_url: str | None = None,
+    status: str | None = None,
+) -> Payment:
+    """Update external SBP provider fields and/or status on a payment record."""
+    if external_payment_id is not None:
+        payment.external_payment_id = external_payment_id
+    if payment_url is not None:
+        payment.payment_url = payment_url
+    if status is not None:
+        payment.status = status
+    await session.commit()
+    await session.refresh(payment)
+    return payment
+
+
+async def mark_payment_paid_and_activate_sub(
+    session: AsyncSession,
+    payment: Payment,
+    *,
+    now: datetime | None = None,
+) -> tuple[Subscription, bool, bool]:
+    """Atomically mark a payment as paid and create/extend its subscription.
+
+    Idempotent: if ``payment.status`` is already ``"paid"`` and
+    ``payment.subscription_id`` is set, the subscription is NOT extended again.
+    Returns ``(subscription, is_extended, already_paid)``.
+    """
+    current_time = now or utcnow()
+
+    if payment.status == PaymentStatus.PAID.value and payment.subscription_id is not None:
+        existing_sub = await session.scalar(
+            select(Subscription).where(Subscription.id == payment.subscription_id)
+        )
+        if existing_sub is not None:
+            return existing_sub, False, True
+
+    tariff = payment.tariff or await get_tariff_by_id(
+        session,
+        payment.tariff_id,
+        channel_id=payment.channel_id,
+    )
+    if tariff is None:
+        raise ValueError(f"Tariff #{payment.tariff_id} not found for payment #{payment.id}")
+
+    subscription, is_extended = await create_or_extend_subscription(
+        session,
+        user_id=payment.user_id,
+        channel_id=payment.channel_id,
+        tariff=tariff,
+        now=current_time,
+    )
+
+    payment.status = PaymentStatus.PAID.value
+    payment.subscription_id = subscription.id
+    if payment.paid_at is None:
+        payment.paid_at = current_time
+    await session.commit()
+    await session.refresh(payment)
+    return subscription, is_extended, False
 
 
 # ---------------------------------------------------------------------------

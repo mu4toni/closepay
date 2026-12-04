@@ -30,8 +30,18 @@ class SubscriptionStatus(StrEnum):
 class PaymentStatus(StrEnum):
     """Allowed payment lifecycle statuses."""
 
+    PENDING = "pending"
     PAID = "paid"
+    CANCELED = "canceled"
+    FAILED = "failed"
     REFUNDED = "refunded"
+
+
+class PaymentProvider(StrEnum):
+    """Supported payment providers."""
+
+    STARS = "stars"
+    SBP = "sbp"
 
 
 class Base(AsyncAttrs, DeclarativeBase):
@@ -50,6 +60,12 @@ class User(Base):
     )
     username: Mapped[str | None] = mapped_column(String(64), nullable=True)
     full_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    is_admin: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default="false",
+        nullable=False,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
         default=utcnow,
@@ -124,7 +140,8 @@ class Tariff(Base):
         nullable=False,
     )
     name: Mapped[str] = mapped_column(String(128), nullable=False)
-    price_stars: Mapped[int] = mapped_column(Integer, nullable=False)
+    price_stars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    price_rub: Mapped[int | None] = mapped_column(Integer, nullable=True)
     duration_days: Mapped[int] = mapped_column(Integer, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
@@ -214,17 +231,25 @@ class Payment(Base):
         index=True,
         nullable=True,
     )
-    amount_stars: Mapped[int] = mapped_column(Integer, nullable=False)
+    provider: Mapped[str] = mapped_column(
+        String(32),
+        default=PaymentProvider.STARS.value,
+        server_default=PaymentProvider.STARS.value,
+        index=True,
+        nullable=False,
+    )
     currency: Mapped[str] = mapped_column(String(8), default="XTR", nullable=False)
-    telegram_payment_charge_id: Mapped[str] = mapped_column(
+    amount: Mapped[int] = mapped_column(Integer, nullable=False)
+    external_payment_id: Mapped[str] = mapped_column(
         String(255),
         unique=True,
         index=True,
         nullable=False,
     )
+    payment_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     status: Mapped[str] = mapped_column(
         String(16),
-        default=PaymentStatus.PAID.value,
+        default=PaymentStatus.PENDING.value,
         index=True,
         nullable=False,
     )
@@ -234,6 +259,7 @@ class Payment(Base):
         server_default=func.now(),
         nullable=False,
     )
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     user: Mapped[User] = relationship("User", back_populates="payments")
     channel: Mapped[Channel] = relationship("Channel", back_populates="payments")

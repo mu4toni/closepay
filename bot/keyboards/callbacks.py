@@ -41,10 +41,24 @@ class SubscriberInviteCB(CallbackData, prefix="sinv"):
 
 
 class BuyTariffCB(CallbackData, prefix="buy"):
-    """Trigger Telegram Stars invoice for a specific tariff."""
+    """Select a tariff for payment."""
 
     channel_id: int
     tariff_id: int
+
+
+class PayMethodCB(CallbackData, prefix="pmth"):
+    """Select payment method ('sbp' or 'stars') for a chosen tariff."""
+
+    channel_id: int
+    tariff_id: int
+    method: str
+
+
+class CheckPaymentCB(CallbackData, prefix="chkpay"):
+    """Check status of a pending SBP payment."""
+
+    payment_id: int
 
 
 class OwnerSubscribersCB(CallbackData, prefix="osub"):
@@ -79,3 +93,4 @@ class SuperAdminCB(CallbackData, prefix="sadm"):
     """Actions in the platform super-admin (/admin) dashboard."""
 
     action: str
+    target_id: int = 0

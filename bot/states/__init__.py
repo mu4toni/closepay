@@ -1,4 +1,5 @@
 from bot.states.channel import (
+    AdminManageStates,
     ConnectChannelStates,
     CreateTariffStates,
     EditChannelStates,
@@ -7,6 +8,7 @@ from bot.states.channel import (
 )
 
 __all__ = [
+    "AdminManageStates",
     "ConnectChannelStates",
     "CreateTariffStates",
     "EditChannelStates",

@@ -37,10 +37,10 @@ class BotRuntime:
         )
         self.dp = Dispatcher(
             storage=PostgresFSMStorage(self.session_maker),
-            settings=settings,
-            admin_ids=frozenset(settings.ADMIN_IDS),
-            session_maker=self.session_maker,
         )
+        self.dp["settings"] = settings
+        self.dp["admin_ids"] = frozenset(settings.ADMIN_IDS)
+        self.dp["session_maker"] = self.session_maker
         self.dp.update.middleware(DbSessionMiddleware(self.session_maker))
         register_routers(self.dp)
 

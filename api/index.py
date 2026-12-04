@@ -15,8 +15,15 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request, status
 from pydantic import ValidationError
 from sqlalchemy import text
 
+from bot.database import PaymentStatus, requests as db
 from bot.runtime import get_runtime, shutdown_runtime
-from bot.services import check_subscriptions
+from bot.services import (
+    SBPProviderError,
+    SBPWebhookVerificationError,
+    check_subscriptions,
+    fulfill_paid_subscription,
+    get_sbp_provider,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -220,6 +227,68 @@ async def telegram_webhook(
         )
 
     return {"ok": True}
+
+
+@app.post("/api/payments/sbp/webhook")
+async def sbp_payment_webhook(request: Request) -> dict[str, Any]:
+    """Receive SBP gateway webhooks, verify signature, and fulfill paid subscriptions."""
+    runtime = get_runtime()
+    try:
+        provider = get_sbp_provider(runtime.settings)
+    except SBPProviderError as exc:
+        logger.warning("SBP webhook rejected because SBP is unavailable: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="SBP payment provider is not enabled or configured.",
+        ) from exc
+
+    body = await request.body()
+    try:
+        event = provider.verify_and_parse_webhook(request.headers, body)
+    except SBPWebhookVerificationError as exc:
+        logger.warning("Rejected invalid SBP webhook: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid SBP webhook signature or payload.",
+        ) from exc
+
+    await runtime.ensure_db_initialized()
+
+    async with runtime.session_maker() as session:
+        payment = await db.get_payment_by_external_id(session, event.external_id)
+        if payment is None:
+            logger.warning(
+                "Received SBP webhook for unknown external_id=%s (status=%s)",
+                event.external_id,
+                event.status,
+            )
+            return {"ok": True, "status": "ignored"}
+
+        if event.status == PaymentStatus.PAID.value:
+            fulfillment = await fulfill_paid_subscription(
+                bot=runtime.bot,
+                session=session,
+                payment=payment,
+                notify_user=True,
+            )
+            return {
+                "ok": True,
+                "status": "paid",
+                "already_fulfilled": fulfillment.already_fulfilled,
+                "subscription_id": fulfillment.subscription.id,
+            }
+
+        if (
+            event.status in {PaymentStatus.CANCELED.value, PaymentStatus.FAILED.value}
+            and payment.status == PaymentStatus.PENDING.value
+        ):
+            await db.update_payment_external_details(
+                session,
+                payment,
+                status=event.status,
+            )
+
+    return {"ok": True, "status": event.status}
 
 
 @app.get("/api/cron")
