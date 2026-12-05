@@ -12,37 +12,31 @@ REQUEST_CHANNEL_ID = 1
 REQUEST_GROUP_ID = 2
 
 
+def _build_admin_rights(**overrides: bool) -> ChatAdministratorRights:
+    """Build ``ChatAdministratorRights`` with all model fields defaulted to ``False``.
+
+    Avoids Pydantic ``ValidationError`` when newer aiogram / Telegram Bot API
+    versions add new required boolean fields (e.g. ``can_send_welcome_messages``).
+    """
+    defaults: dict[str, bool] = {
+        name: False for name in ChatAdministratorRights.model_fields
+    }
+    for key, value in overrides.items():
+        if key in defaults:
+            defaults[key] = value
+    return ChatAdministratorRights(**defaults)
+
+
 def _owner_min_admin_rights() -> ChatAdministratorRights:
     """Minimum admin rights required for the user selecting their channel or group."""
-    return ChatAdministratorRights(
-        is_anonymous=False,
-        can_manage_chat=True,
-        can_delete_messages=False,
-        can_manage_video_chats=False,
-        can_restrict_members=False,
-        can_promote_members=False,
-        can_change_info=False,
-        can_invite_users=False,
-        can_post_stories=False,
-        can_edit_stories=False,
-        can_delete_stories=False,
-    )
+    return _build_admin_rights(can_manage_chat=True)
 
 
 def _bot_required_admin_rights() -> ChatAdministratorRights:
     """Minimum admin rights required for the bot (invite links + kick expired users)."""
-    return ChatAdministratorRights(
-        is_anonymous=False,
-        can_manage_chat=False,
-        can_delete_messages=False,
-        can_manage_video_chats=False,
-        can_restrict_members=True,
-        can_promote_members=False,
-        can_change_info=False,
+    return _build_admin_rights(
         can_invite_users=True,
-        can_post_stories=False,
-        can_edit_stories=False,
-        can_delete_stories=False,
+        can_restrict_members=True,
     )
 
 
