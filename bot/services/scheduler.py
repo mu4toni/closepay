@@ -40,7 +40,7 @@ class SubscriptionCheckResult:
         return asdict(self)
 
 
-async def _kick_user_from_channel(
+async def kick_user_from_channel(
     bot: Bot,
     *,
     tg_channel_id: int,
@@ -92,6 +92,9 @@ async def _kick_user_from_channel(
             subscription_id,
             exc,
         )
+
+
+_kick_user_from_channel = kick_user_from_channel
 
 
 async def _process_expired_subscription(

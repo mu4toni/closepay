@@ -180,6 +180,12 @@ class Settings(BaseSettings):
         base = self.WEBHOOK_URL.removesuffix("/api/webhook").rstrip("/")
         return f"{base}/api/payments/yookassa/webhook"
 
+    @property
+    def webapp_url(self) -> str:
+        """Public HTTPS URL for the Telegram Mini App (/webapp)."""
+        base = self.WEBHOOK_URL.removesuffix("/api/webhook").rstrip("/")
+        return f"{base}/webapp"
+
     def require_encryption_key(self) -> str:
         """Return validated Fernet ENCRYPTION_KEY or raise a clear error if unset/invalid."""
         from bot.utils.crypto import require_encryption_key

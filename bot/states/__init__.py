@@ -7,6 +7,7 @@ from bot.states.channel import (
     EditTariffStates,
     GrantAccessStates,
     PlatformGrantAccessStates,
+    PlatformRevokeAccessStates,
     PlatformTariffCreateStates,
     PlatformTariffEditStates,
 )
@@ -20,6 +21,7 @@ __all__ = [
     "EditTariffStates",
     "GrantAccessStates",
     "PlatformGrantAccessStates",
+    "PlatformRevokeAccessStates",
     "PlatformTariffCreateStates",
     "PlatformTariffEditStates",
 ]

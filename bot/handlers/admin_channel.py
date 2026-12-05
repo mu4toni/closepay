@@ -35,6 +35,7 @@ from bot.keyboards import (
     OwnerChannelCB,
     OwnerSubscribersCB,
     OwnerTariffCB,
+    RevokeSubCB,
     TariffDurationCB,
     cancel_fsm_kb,
     channel_card_kb,
@@ -46,12 +47,13 @@ from bot.keyboards import (
     invite_link_kb,
     main_menu_kb,
     my_channels_kb,
+    revoke_subscription_confirm_kb,
     select_channel_reply_kb,
     tariff_card_kb,
     tariff_delete_confirm_kb,
     tariff_duration_kb,
 )
-from bot.services import SBPProviderError, YooKassaClient
+from bot.services import SBPProviderError, YooKassaClient, kick_user_from_channel
 from bot.states import (
     ChannelYooKassaStates,
     ConnectChannelStates,
@@ -129,6 +131,13 @@ def _parse_optional_price(
 
 def _get_root_admin_ids(settings: Settings | None) -> list[int]:
     return list(settings.ADMIN_IDS) if settings is not None else []
+
+
+def _is_super_admin(telegram_id: int | None, settings: Settings | None) -> bool:
+    """Return True only for root super-admins listed in settings.ADMIN_IDS."""
+    if telegram_id is None or settings is None:
+        return False
+    return telegram_id in settings.ADMIN_IDS
 
 
 def _is_sbp_enabled(settings: Settings | None) -> bool:
@@ -223,6 +232,7 @@ async def _render_channel_card(
     channel: Channel,
     *,
     bot_username: str | None = None,
+    allow_stars: bool = True,
 ) -> tuple[str, list]:
     tariffs = await db.get_channel_tariffs(session, channel.id, active_only=False)
     active_subscribers = await db.count_active_subscribers(session, channel.id)
@@ -245,7 +255,11 @@ async def _render_channel_card(
         for tariff in tariffs:
             state_badge = "✅" if tariff.is_active else "⏸"
             duration = format_duration(tariff.effective_duration_minutes)
-            prices = format_tariff_prices(tariff.price_stars, tariff.price_rub)
+            prices = format_tariff_prices(
+                tariff.price_stars,
+                tariff.price_rub,
+                include_stars=allow_stars,
+            )
             tariff_lines.append(
                 f"  {state_badge} <b>{escape_html(tariff.name)}</b> — "
                 f"{prices} ({duration})"
@@ -277,11 +291,17 @@ async def _show_channel_card_message(
     *,
     edit: bool = True,
     prefix_notice: str | None = None,
+    allow_stars: bool = True,
 ) -> None:
-    text, tariffs = await _render_channel_card(session, bot, channel)
+    text, tariffs = await _render_channel_card(
+        session,
+        bot,
+        channel,
+        allow_stars=allow_stars,
+    )
     if prefix_notice:
         text = f"{prefix_notice}\n\n{text}"
-    markup = channel_card_kb(channel, tariffs)
+    markup = channel_card_kb(channel, tariffs, allow_stars=allow_stars)
     if edit:
         await safe_edit_text(message, text, reply_markup=markup)
     else:
@@ -299,6 +319,8 @@ async def _render_tariff_card(
     session: AsyncSession,
     channel: Channel,
     tariff: Tariff,
+    *,
+    allow_stars: bool = True,
 ) -> tuple[str, bool]:
     sub_count = await db.count_tariff_subscriptions(session, tariff.id)
     pay_count = await db.count_tariff_payments(session, tariff.id)
@@ -317,12 +339,17 @@ async def _render_tariff_card(
     lines = [
         f"💳 <b>Тариф «{escape_html(tariff.name)}»</b>",
         f"📢 Канал: <b>{escape_html(channel.title)}</b>\n",
-        f"⭐ Цена (Telegram Stars): <b>{stars_label}</b>",
-        f"📱 Цена (СБП RUB): <b>{rub_label}</b>",
-        f"📅 Срок доступа: <b>{duration}</b>",
-        f"📌 Статус: {status_text}",
-        f"👥 Записей о подписках: <b>{sub_count}</b>",
     ]
+    if allow_stars:
+        lines.append(f"⭐ Цена (Telegram Stars): <b>{stars_label}</b>")
+    lines.extend(
+        [
+            f"📱 Цена (СБП RUB): <b>{rub_label}</b>",
+            f"📅 Срок доступа: <b>{duration}</b>",
+            f"📌 Статус: {status_text}",
+            f"👥 Записей о подписках: <b>{sub_count}</b>",
+        ]
+    )
     if not can_delete:
         lines.append(
             "\nℹ️ <i>По этому тарифу уже есть записи в подписках/оплатах, поэтому "
@@ -339,11 +366,22 @@ async def _show_tariff_card_message(
     *,
     edit: bool = True,
     prefix_notice: str | None = None,
+    allow_stars: bool = True,
 ) -> None:
-    text, can_delete = await _render_tariff_card(session, channel, tariff)
+    text, can_delete = await _render_tariff_card(
+        session,
+        channel,
+        tariff,
+        allow_stars=allow_stars,
+    )
     if prefix_notice:
         text = f"{prefix_notice}\n\n{text}"
-    markup = tariff_card_kb(channel.id, tariff, can_delete=can_delete)
+    markup = tariff_card_kb(
+        channel.id,
+        tariff,
+        can_delete=can_delete,
+        allow_stars=allow_stars,
+    )
     if edit:
         await safe_edit_text(message, text, reply_markup=markup)
     else:
@@ -417,9 +455,10 @@ async def cmd_start(
     root_admin_ids = _get_root_admin_ids(settings)
     is_admin = await db.is_user_admin(session, user.telegram_id, root_admin_ids)
     menu_text = await _build_main_menu_text(session, user, is_admin=is_admin)
+    webapp_url = settings.webapp_url if settings is not None else None
     await message.answer(
         menu_text,
-        reply_markup=main_menu_kb(is_admin=is_admin),
+        reply_markup=main_menu_kb(is_admin=is_admin, webapp_url=webapp_url),
     )
 
 
@@ -440,11 +479,12 @@ async def cb_main_menu(
     root_admin_ids = _get_root_admin_ids(settings)
     is_admin = await db.is_user_admin(session, user.telegram_id, root_admin_ids)
     menu_text = await _build_main_menu_text(session, user, is_admin=is_admin)
+    webapp_url = settings.webapp_url if settings is not None else None
     if isinstance(callback.message, Message):
         await safe_edit_text(
             callback.message,
             menu_text,
-            reply_markup=main_menu_kb(is_admin=is_admin),
+            reply_markup=main_menu_kb(is_admin=is_admin, webapp_url=webapp_url),
         )
     await safe_answer_callback(callback)
 
@@ -475,6 +515,7 @@ async def cb_cancel_fsm(
             user.telegram_id,
             root_admin_ids,
         ):
+            allow_stars = _is_super_admin(user.telegram_id, settings)
             channel = await db.get_owner_channel(session, channel_id, user.id)
             if channel is not None:
                 if isinstance(tariff_id, int):
@@ -490,6 +531,7 @@ async def cb_cancel_fsm(
                             channel,
                             tariff,
                             edit=True,
+                            allow_stars=allow_stars,
                         )
                         await safe_answer_callback(callback, "Действие отменено.")
                         return
@@ -500,16 +542,18 @@ async def cb_cancel_fsm(
                     bot,
                     channel,
                     edit=True,
+                    allow_stars=allow_stars,
                 )
                 await safe_answer_callback(callback, "Действие отменено.")
                 return
 
         is_admin = await db.is_user_admin(session, user.telegram_id, root_admin_ids)
         menu_text = await _build_main_menu_text(session, user, is_admin=is_admin)
+        webapp_url = settings.webapp_url if settings is not None else None
         await safe_edit_text(
             callback.message,
             menu_text,
-            reply_markup=main_menu_kb(is_admin=is_admin),
+            reply_markup=main_menu_kb(is_admin=is_admin, webapp_url=webapp_url),
         )
     await safe_answer_callback(callback, "Действие отменено.")
 
@@ -528,6 +572,7 @@ async def _connect_channel_by_target(
     user: User,
     target: int | str,
     bot_username: str | None = None,
+    allow_stars: bool = True,
 ) -> None:
     """Validate bot/user admin permissions for ``target`` and register/update the channel."""
     if message.from_user is None:
@@ -652,10 +697,11 @@ async def _connect_channel_by_target(
             bot,
             updated,
             bot_username=bot_username,
+            allow_stars=allow_stars,
         )
         await message.answer(
             text,
-            reply_markup=channel_card_kb(updated, tariffs),
+            reply_markup=channel_card_kb(updated, tariffs, allow_stars=allow_stars),
             disable_web_page_preview=True,
         )
         return
@@ -750,6 +796,7 @@ async def process_connect_channel_shared(
         user=user,
         target=message.chat_shared.chat_id,
         bot_username=bot_username,
+        allow_stars=_is_super_admin(user.telegram_id, settings),
     )
 
 
@@ -780,9 +827,10 @@ async def process_connect_channel_cancel(
     root_admin_ids = _get_root_admin_ids(settings)
     is_admin = await db.is_user_admin(session, user.telegram_id, root_admin_ids)
     menu_text = await _build_main_menu_text(session, user, is_admin=is_admin)
+    webapp_url = settings.webapp_url if settings is not None else None
     await message.answer(
         menu_text,
-        reply_markup=main_menu_kb(is_admin=is_admin),
+        reply_markup=main_menu_kb(is_admin=is_admin, webapp_url=webapp_url),
     )
 
 
@@ -824,6 +872,7 @@ async def process_connect_channel(
         user=user,
         target=target,
         bot_username=bot_username,
+        allow_stars=_is_super_admin(user.telegram_id, settings),
     )
 
 
@@ -919,17 +968,19 @@ async def on_bot_my_chat_member(
             "подключите ЮKassa (СБП)."
         )
 
+    allow_stars = _is_super_admin(actor.id, settings)
     text, tariffs = await _render_channel_card(
         session,
         bot,
         channel,
         bot_username=bot_username,
+        allow_stars=allow_stars,
     )
     try:
         await bot.send_message(
             chat_id=actor.id,
             text=f"{prefix_notice}\n\n{text}",
-            reply_markup=channel_card_kb(channel, tariffs),
+            reply_markup=channel_card_kb(channel, tariffs, allow_stars=allow_stars),
             disable_web_page_preview=True,
         )
     except (TelegramForbiddenError, TelegramBadRequest, TelegramAPIError) as exc:
@@ -1016,6 +1067,7 @@ async def cb_view_channel(
             bot,
             channel,
             edit=True,
+            allow_stars=_is_super_admin(user.telegram_id, settings),
         )
     await safe_answer_callback(callback)
 
@@ -1055,6 +1107,7 @@ async def cb_toggle_channel_public(
             bot,
             updated,
             edit=True,
+            allow_stars=_is_super_admin(user.telegram_id, settings),
         )
     await safe_answer_callback(callback, notice)
 
@@ -1090,6 +1143,7 @@ async def cb_toggle_channel_active(
             bot,
             updated,
             edit=True,
+            allow_stars=_is_super_admin(user.telegram_id, settings),
         )
     await safe_answer_callback(callback, status_notice)
 
@@ -1134,6 +1188,7 @@ async def cb_toggle_tariff(
             bot,
             channel,
             edit=True,
+            allow_stars=_is_super_admin(user.telegram_id, settings),
         )
     await safe_answer_callback(callback, notice)
 
@@ -1158,13 +1213,18 @@ async def cb_channel_stats(
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
         return
 
+    allow_stars = _is_super_admin(user.telegram_id, settings)
     stats = await db.get_channel_stats(session, channel.id)
 
     if stats.tariffs:
         tariff_lines = []
         for item in stats.tariffs:
             badge = "✅" if item.is_active else "⏸"
-            prices = format_tariff_prices(item.price_stars, item.price_rub)
+            prices = format_tariff_prices(
+                item.price_stars,
+                item.price_rub,
+                include_stars=allow_stars,
+            )
             tariff_lines.append(
                 f"  {badge} <b>{escape_html(item.name)}</b> "
                 f"({prices} / {format_duration(item.duration_minutes)}): "
@@ -1174,11 +1234,19 @@ async def cb_channel_stats(
     else:
         tariffs_section = "  <i>Тарифы ещё не созданы</i>"
 
+    show_stars_revenue = allow_stars or stats.total_revenue_stars > 0
+    if show_stars_revenue:
+        revenue_all = f"<b>{stats.total_revenue_stars} ⭐</b> · <b>{stats.total_revenue_rub} ₽</b>"
+        revenue_30d = f"<b>{stats.revenue_30d_stars} ⭐</b> · <b>{stats.revenue_30d_rub} ₽</b>"
+    else:
+        revenue_all = f"<b>{stats.total_revenue_rub} ₽</b>"
+        revenue_30d = f"<b>{stats.revenue_30d_rub} ₽</b>"
+
     text = (
         f"📊 <b>Статистика канала «{escape_html(channel.title)}»</b>\n\n"
         f"💰 <b>Выручка:</b>\n"
-        f"  • За всё время: <b>{stats.total_revenue_stars} ⭐</b> · <b>{stats.total_revenue_rub} ₽</b>\n"
-        f"  • За последние 30 дней: <b>{stats.revenue_30d_stars} ⭐</b> · <b>{stats.revenue_30d_rub} ₽</b>\n\n"
+        f"  • За всё время: {revenue_all}\n"
+        f"  • За последние 30 дней: {revenue_30d}\n\n"
         f"👥 Активных подписчиков: <b>{stats.active_subscribers}</b>\n"
         f"♾ Из них бессрочных: <b>{stats.lifetime_subscribers}</b>\n"
         f"⏳ Истекают в ближайшие 3 дня: <b>{stats.expiring_soon_subscribers}</b>\n"
@@ -1292,6 +1360,7 @@ async def process_edit_description(
         updated,
         edit=False,
         prefix_notice="✅ Описание канала обновлено.",
+        allow_stars=_is_super_admin(user.telegram_id, settings),
     )
 
 
@@ -1304,7 +1373,7 @@ async def process_edit_description_invalid(message: Message) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Create tariff (FSM): Name -> Price in Stars -> Duration
+# Create tariff (FSM): Name -> [Price in Stars (super-admin)] -> Price RUB -> Duration
 # ---------------------------------------------------------------------------
 
 
@@ -1332,9 +1401,10 @@ async def cb_start_add_tariff(
     await state.set_state(CreateTariffStates.waiting_for_name)
     await state.update_data(channel_id=channel.id)
 
+    total_steps = 4 if _is_super_admin(user.telegram_id, settings) else 3
     text = (
         f"➕ <b>Новый тариф для «{escape_html(channel.title)}»</b>\n\n"
-        "Шаг 1 из 4. Введите <b>название тарифа</b>\n"
+        f"Шаг 1 из {total_steps}. Введите <b>название тарифа</b>\n"
         "<i>Например: «1 месяц», «Квартал VIP», «Доступ навсегда»</i>"
     )
     if isinstance(callback.message, Message):
@@ -1343,7 +1413,11 @@ async def cb_start_add_tariff(
 
 
 @router.message(CreateTariffStates.waiting_for_name, F.text)
-async def process_tariff_name(message: Message, state: FSMContext) -> None:
+async def process_tariff_name(
+    message: Message,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
     if message.text is None:
         return
 
@@ -1356,13 +1430,28 @@ async def process_tariff_name(message: Message, state: FSMContext) -> None:
         )
         return
 
-    await state.update_data(tariff_name=name)
-    await state.set_state(CreateTariffStates.waiting_for_price)
+    allow_stars = _is_super_admin(
+        message.from_user.id if message.from_user is not None else None,
+        settings,
+    )
+    if allow_stars:
+        await state.update_data(tariff_name=name)
+        await state.set_state(CreateTariffStates.waiting_for_price)
+        await message.answer(
+            f"Тариф: <b>{escape_html(name)}</b>\n\n"
+            "Шаг 2 из 4. Введите <b>стоимость в Telegram Stars (⭐)</b> — целое число "
+            f"от {MIN_STARS_PRICE} до {MAX_STARS_PRICE}.\n"
+            "<i>Отправьте <code>0</code> или <code>-</code>, если хотите отключить оплату Stars для этого тарифа:</i>",
+            reply_markup=cancel_fsm_kb(),
+        )
+        return
+
+    await state.update_data(tariff_name=name, price_stars=None)
+    await state.set_state(CreateTariffStates.waiting_for_price_rub)
     await message.answer(
         f"Тариф: <b>{escape_html(name)}</b>\n\n"
-        "Шаг 2 из 4. Введите <b>стоимость в Telegram Stars (⭐)</b> — целое число "
-        f"от {MIN_STARS_PRICE} до {MAX_STARS_PRICE}.\n"
-        "<i>Отправьте <code>0</code> или <code>-</code>, если хотите отключить оплату Stars для этого тарифа:</i>",
+        "Шаг 2 из 3. Введите <b>стоимость в рублях (₽) для СБП</b> — целое число "
+        f"от {MIN_RUB_PRICE} до {MAX_RUB_PRICE}:",
         reply_markup=cancel_fsm_kb(),
     )
 
@@ -1376,8 +1465,29 @@ async def process_tariff_name_invalid(message: Message) -> None:
 
 
 @router.message(CreateTariffStates.waiting_for_price, F.text)
-async def process_tariff_price(message: Message, state: FSMContext) -> None:
+async def process_tariff_price(
+    message: Message,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
     if message.text is None:
+        return
+
+    allow_stars = _is_super_admin(
+        message.from_user.id if message.from_user is not None else None,
+        settings,
+    )
+    if not allow_stars:
+        data = await state.get_data()
+        tariff_name = str(data.get("tariff_name", ""))
+        await state.update_data(price_stars=None)
+        await state.set_state(CreateTariffStates.waiting_for_price_rub)
+        await message.answer(
+            f"Тариф: <b>{escape_html(tariff_name)}</b>\n\n"
+            "Шаг 2 из 3. Введите <b>стоимость в рублях (₽) для СБП</b> — целое число "
+            f"от {MIN_RUB_PRICE} до {MAX_RUB_PRICE}:",
+            reply_markup=cancel_fsm_kb(),
+        )
         return
 
     price_stars = _parse_optional_price(
@@ -1425,15 +1535,48 @@ async def process_tariff_price_invalid(message: Message) -> None:
 
 
 @router.message(CreateTariffStates.waiting_for_price_rub, F.text)
-async def process_tariff_price_rub(message: Message, state: FSMContext) -> None:
+async def process_tariff_price_rub(
+    message: Message,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
     if message.text is None:
         return
 
+    allow_stars = _is_super_admin(
+        message.from_user.id if message.from_user is not None else None,
+        settings,
+    )
     price_rub = _parse_optional_price(
         message.text,
         min_price=MIN_RUB_PRICE,
         max_price=MAX_RUB_PRICE,
     )
+
+    if not allow_stars:
+        if price_rub is None or price_rub <= 0:
+            await message.answer(
+                "❌ Цена в рублях должна быть целым числом от "
+                f"<b>{MIN_RUB_PRICE}</b> до <b>{MAX_RUB_PRICE}</b> ₽.\n"
+                "Введите корректное значение:",
+                reply_markup=cancel_fsm_kb(),
+            )
+            return
+
+        data = await state.get_data()
+        tariff_name = str(data.get("tariff_name", ""))
+        await state.update_data(price_stars=None, price_rub=price_rub)
+        await state.set_state(CreateTariffStates.waiting_for_duration)
+
+        prices_label = format_tariff_prices(None, price_rub, include_stars=False)
+        await message.answer(
+            f"Тариф: <b>{escape_html(tariff_name)}</b>\n"
+            f"Стоимость: <b>{prices_label}</b>\n\n"
+            f"Шаг 3 из 3. Укажите <b>срок действия доступа</b>.\n{_DURATION_INPUT_HINT}",
+            reply_markup=tariff_duration_kb(),
+        )
+        return
+
     if price_rub is None:
         await message.answer(
             "❌ Цена в рублях должна быть целым числом от "
@@ -1446,7 +1589,8 @@ async def process_tariff_price_rub(message: Message, state: FSMContext) -> None:
 
     data = await state.get_data()
     tariff_name = str(data.get("tariff_name", ""))
-    price_stars = int(data.get("price_stars", 0))
+    raw_stars = data.get("price_stars")
+    price_stars = int(raw_stars) if isinstance(raw_stars, int) else 0
 
     if price_stars <= 0 and price_rub <= 0:
         await message.answer(
@@ -1470,12 +1614,22 @@ async def process_tariff_price_rub(message: Message, state: FSMContext) -> None:
 
 
 @router.message(CreateTariffStates.waiting_for_price_rub)
-async def process_tariff_price_rub_invalid(message: Message) -> None:
-    await message.answer(
-        "⚠️ Введите цену в рублях целым числом (например, <code>290</code>) "
-        "или <code>0</code> / <code>-</code> для отключения.",
-        reply_markup=cancel_fsm_kb(),
+async def process_tariff_price_rub_invalid(
+    message: Message,
+    settings: Settings | None = None,
+) -> None:
+    allow_stars = _is_super_admin(
+        message.from_user.id if message.from_user is not None else None,
+        settings,
     )
+    if allow_stars:
+        hint = (
+            "⚠️ Введите цену в рублях целым числом (например, <code>290</code>) "
+            "или <code>0</code> / <code>-</code> для отключения."
+        )
+    else:
+        hint = "⚠️ Введите цену в рублях целым числом (например, <code>290</code>)."
+    await message.answer(hint, reply_markup=cancel_fsm_kb())
 
 
 async def _finalize_tariff_creation(
@@ -1487,20 +1641,30 @@ async def _finalize_tariff_creation(
     user: User,
     duration_minutes: int,
     edit: bool,
+    allow_stars: bool = True,
 ) -> tuple[bool, str]:
     data = await state.get_data()
     channel_id = data.get("channel_id")
     tariff_name = data.get("tariff_name")
-    price_stars = data.get("price_stars")
-    price_rub = data.get("price_rub", 0)
+    raw_stars = data.get("price_stars")
+    raw_rub = data.get("price_rub")
     await state.clear()
+
+    effective_stars = (
+        raw_stars
+        if allow_stars and isinstance(raw_stars, int) and raw_stars > 0
+        else None
+    )
+    effective_rub = (
+        raw_rub
+        if isinstance(raw_rub, int) and raw_rub > 0
+        else None
+    )
 
     if not (
         isinstance(channel_id, int)
         and isinstance(tariff_name, str)
-        and isinstance(price_stars, int)
-        and isinstance(price_rub, int)
-        and (price_stars > 0 or price_rub > 0)
+        and (effective_stars is not None or effective_rub is not None)
     ):
         return False, "Сессия создания тарифа устарела. Начните заново."
 
@@ -1512,12 +1676,16 @@ async def _finalize_tariff_creation(
         session,
         channel_id=channel.id,
         name=tariff_name,
-        price_stars=price_stars,
-        price_rub=price_rub,
+        price_stars=effective_stars,
+        price_rub=effective_rub,
         duration_minutes=duration_minutes,
     )
 
-    prices_label = format_tariff_prices(tariff.price_stars, tariff.price_rub)
+    prices_label = format_tariff_prices(
+        tariff.price_stars,
+        tariff.price_rub,
+        include_stars=allow_stars,
+    )
     notice = (
         f"✅ Тариф <b>{escape_html(tariff.name)}</b> "
         f"({prices_label} / {format_duration(tariff.effective_duration_minutes)}) успешно добавлен!"
@@ -1530,6 +1698,7 @@ async def _finalize_tariff_creation(
             channel,
             edit=edit,
             prefix_notice=notice,
+            allow_stars=allow_stars,
         )
     return True, "Тариф создан!"
 
@@ -1567,6 +1736,7 @@ async def process_tariff_duration(
         user=user,
         duration_minutes=callback_data.minutes,
         edit=True,
+        allow_stars=_is_super_admin(user.telegram_id, settings),
     )
     await safe_answer_callback(callback, feedback, show_alert=not ok)
 
@@ -1607,6 +1777,7 @@ async def process_tariff_duration_text(
         user=user,
         duration_minutes=total_minutes,
         edit=False,
+        allow_stars=_is_super_admin(user.telegram_id, settings),
     )
     if not ok:
         await message.answer(f"❌ {escape_html(feedback)}", reply_markup=main_menu_kb())
@@ -1663,6 +1834,7 @@ async def cb_view_tariff(
             channel,
             tariff,
             edit=True,
+            allow_stars=_is_super_admin(user.telegram_id, settings),
         )
     await safe_answer_callback(callback)
 
@@ -1706,6 +1878,7 @@ async def cb_toggle_tariff_in_card(
             channel,
             updated,
             edit=True,
+            allow_stars=_is_super_admin(user.telegram_id, settings),
         )
     await safe_answer_callback(callback, notice)
 
@@ -1808,6 +1981,7 @@ async def process_edit_tariff_name(
         updated,
         edit=False,
         prefix_notice="✅ Название тарифа обновлено.",
+        allow_stars=_is_super_admin(user.telegram_id, settings),
     )
 
 
@@ -1834,6 +2008,13 @@ async def cb_start_edit_tariff_price(
         full_name=callback.from_user.full_name,
     )
     if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
+    if not _is_super_admin(user.telegram_id, settings):
+        await safe_answer_callback(
+            callback,
+            "Оплата через Telegram Stars недоступна для вашего аккаунта.",
+            show_alert=True,
+        )
         return
     channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
     if channel is None:
@@ -1881,6 +2062,13 @@ async def process_edit_tariff_price(
         full_name=message.from_user.full_name,
     )
     if not await _require_platform_access(message, session, user, settings, state=state):
+        return
+    if not _is_super_admin(user.telegram_id, settings):
+        await state.clear()
+        await message.answer(
+            "❌ Оплата через Telegram Stars недоступна для вашего аккаунта.",
+            reply_markup=main_menu_kb(),
+        )
         return
 
     new_price = _parse_optional_price(
@@ -1935,6 +2123,7 @@ async def process_edit_tariff_price(
         updated,
         edit=False,
         prefix_notice=f"✅ Цена тарифа (Stars) обновлена: <b>{stars_notice}</b>.",
+        allow_stars=True,
     )
 
 
@@ -1980,12 +2169,13 @@ async def cb_start_edit_tariff_price_rub(
     await state.set_state(EditTariffStates.waiting_for_price_rub)
     await state.update_data(channel_id=channel.id, tariff_id=tariff.id)
 
+    allow_stars = _is_super_admin(user.telegram_id, settings)
+    disable_hint = " (или <code>0</code> / <code>-</code> для отключения)" if allow_stars else ""
     text = (
         f"₽ <b>Редактирование цены СБП тарифа «{escape_html(tariff.name)}»</b>\n\n"
         f"Текущая цена: <b>{tariff.price_rub or 0} ₽</b>\n"
         f"Введите новую стоимость в рублях — целое число от "
-        f"<b>{MIN_RUB_PRICE}</b> до <b>{MAX_RUB_PRICE}</b> "
-        "(или <code>0</code> / <code>-</code> для отключения):"
+        f"<b>{MIN_RUB_PRICE}</b> до <b>{MAX_RUB_PRICE}</b>{disable_hint}:"
     )
     if isinstance(callback.message, Message):
         await safe_edit_text(callback.message, text, reply_markup=cancel_fsm_kb())
@@ -2011,12 +2201,22 @@ async def process_edit_tariff_price_rub(
     if not await _require_platform_access(message, session, user, settings, state=state):
         return
 
+    allow_stars = _is_super_admin(user.telegram_id, settings)
     new_price_rub = _parse_optional_price(
         message.text,
         min_price=MIN_RUB_PRICE,
         max_price=MAX_RUB_PRICE,
     )
-    if new_price_rub is None:
+    if not allow_stars:
+        if new_price_rub is None or new_price_rub <= 0:
+            await message.answer(
+                "❌ Цена в рублях должна быть целым числом от "
+                f"<b>{MIN_RUB_PRICE}</b> до <b>{MAX_RUB_PRICE}</b> ₽.\n"
+                "Введите корректное значение:",
+                reply_markup=cancel_fsm_kb(),
+            )
+            return
+    elif new_price_rub is None:
         await message.answer(
             "❌ Цена в рублях должна быть целым числом от "
             f"<b>{MIN_RUB_PRICE}</b> до <b>{MAX_RUB_PRICE}</b> ₽ "
@@ -2045,7 +2245,7 @@ async def process_edit_tariff_price_rub(
         await message.answer("❌ Канал или тариф не найден.", reply_markup=main_menu_kb())
         return
 
-    if new_price_rub <= 0 and (tariff.price_stars or 0) <= 0:
+    if allow_stars and new_price_rub <= 0 and (tariff.price_stars or 0) <= 0:
         await message.answer(
             "❌ Нельзя отключить СБП, пока цена в Telegram Stars равна 0. "
             f"Введите цену в рублях от <b>{MIN_RUB_PRICE}</b> до <b>{MAX_RUB_PRICE}</b>:",
@@ -2063,16 +2263,27 @@ async def process_edit_tariff_price_rub(
         updated,
         edit=False,
         prefix_notice=f"✅ Цена тарифа (СБП) обновлена: <b>{rub_notice}</b>.",
+        allow_stars=allow_stars,
     )
 
 
 @router.message(EditTariffStates.waiting_for_price_rub)
-async def process_edit_tariff_price_rub_invalid(message: Message) -> None:
-    await message.answer(
-        "⚠️ Введите цену в рублях целым числом (например, <code>290</code>) "
-        "или <code>0</code> / <code>-</code> для отключения.",
-        reply_markup=cancel_fsm_kb(),
+async def process_edit_tariff_price_rub_invalid(
+    message: Message,
+    settings: Settings | None = None,
+) -> None:
+    allow_stars = _is_super_admin(
+        message.from_user.id if message.from_user is not None else None,
+        settings,
     )
+    if allow_stars:
+        hint = (
+            "⚠️ Введите цену в рублях целым числом (например, <code>290</code>) "
+            "или <code>0</code> / <code>-</code> для отключения."
+        )
+    else:
+        hint = "⚠️ Введите цену в рублях целым числом (например, <code>290</code>)."
+    await message.answer(hint, reply_markup=cancel_fsm_kb())
 
 
 @router.callback_query(OwnerTariffCB.filter(F.action == "edit_duration"))
@@ -2126,6 +2337,7 @@ async def _finalize_edit_tariff_duration(
     user: User,
     duration_minutes: int,
     edit: bool,
+    allow_stars: bool = True,
 ) -> tuple[bool, str]:
     data = await state.get_data()
     channel_id = data.get("channel_id")
@@ -2158,6 +2370,7 @@ async def _finalize_edit_tariff_duration(
             updated,
             edit=edit,
             prefix_notice=notice,
+            allow_stars=allow_stars,
         )
     return True, "Срок обновлён."
 
@@ -2193,6 +2406,7 @@ async def process_edit_tariff_duration_cb(
         user=user,
         duration_minutes=callback_data.minutes,
         edit=True,
+        allow_stars=_is_super_admin(user.telegram_id, settings),
     )
     await safe_answer_callback(callback, feedback, show_alert=not ok)
 
@@ -2231,6 +2445,7 @@ async def process_edit_tariff_duration_text(
         user=user,
         duration_minutes=total_minutes,
         edit=False,
+        allow_stars=_is_super_admin(user.telegram_id, settings),
     )
     if not ok:
         await message.answer(f"❌ {escape_html(feedback)}", reply_markup=main_menu_kb())
@@ -2273,6 +2488,7 @@ async def cb_request_delete_tariff(
         await safe_answer_callback(callback, "Тариф не найден.", show_alert=True)
         return
 
+    allow_stars = _is_super_admin(user.telegram_id, settings)
     sub_count = await db.count_tariff_subscriptions(session, tariff.id)
     pay_count = await db.count_tariff_payments(session, tariff.id)
     if sub_count > 0 or pay_count > 0:
@@ -2283,6 +2499,7 @@ async def cb_request_delete_tariff(
                 channel,
                 tariff,
                 edit=True,
+                allow_stars=allow_stars,
             )
         await safe_answer_callback(
             callback,
@@ -2291,7 +2508,11 @@ async def cb_request_delete_tariff(
         )
         return
 
-    prices_label = format_tariff_prices(tariff.price_stars, tariff.price_rub)
+    prices_label = format_tariff_prices(
+        tariff.price_stars,
+        tariff.price_rub,
+        include_stars=allow_stars,
+    )
     text = (
         f"🗑 <b>Удаление тарифа «{escape_html(tariff.name)}»</b>\n\n"
         f"Цена: <b>{prices_label}</b> · Срок: <b>{format_duration(tariff.effective_duration_minutes)}</b>\n\n"
@@ -2327,6 +2548,7 @@ async def cb_confirm_delete_tariff(
         await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
         return
 
+    allow_stars = _is_super_admin(user.telegram_id, settings)
     tariff = await db.get_tariff_by_id(
         session,
         callback_data.tariff_id,
@@ -2340,6 +2562,7 @@ async def cb_confirm_delete_tariff(
                 bot,
                 channel,
                 edit=True,
+                allow_stars=allow_stars,
             )
         await safe_answer_callback(callback, "Тариф уже удалён.")
         return
@@ -2354,6 +2577,7 @@ async def cb_confirm_delete_tariff(
                 channel,
                 tariff,
                 edit=True,
+                allow_stars=allow_stars,
             )
         await safe_answer_callback(
             callback,
@@ -2370,41 +2594,28 @@ async def cb_confirm_delete_tariff(
             channel,
             edit=True,
             prefix_notice=f"🗑 Тариф <b>{escape_html(tariff_name)}</b> удалён.",
+            allow_stars=allow_stars,
         )
     await safe_answer_callback(callback, "Тариф удалён.")
 
 
 # ---------------------------------------------------------------------------
-# Active subscribers pagination (10 per page)
+# Active subscribers pagination (10 per page) & subscription revocation
 # ---------------------------------------------------------------------------
 
 
-@router.callback_query(OwnerSubscribersCB.filter())
-async def cb_channel_subscribers(
-    callback: CallbackQuery,
-    callback_data: OwnerSubscribersCB,
+async def _show_channel_subscribers_page(
+    message: Message,
     session: AsyncSession,
-    state: FSMContext,
-    settings: Settings | None = None,
+    channel: Channel,
+    *,
+    page: int,
+    prefix_notice: str | None = None,
 ) -> None:
-    await state.clear()
-    user = await db.upsert_user(
-        session,
-        telegram_id=callback.from_user.id,
-        username=callback.from_user.username,
-        full_name=callback.from_user.full_name,
-    )
-    if not await _require_platform_access(callback, session, user, settings, state=state):
-        return
-    channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
-    if channel is None:
-        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
-        return
-
     subscriptions, total, current_page = await db.get_channel_active_subscribers_page(
         session,
         channel.id,
-        page=callback_data.page,
+        page=page,
         page_size=SUBSCRIBERS_PAGE_SIZE,
     )
     total_pages = max(1, (total + SUBSCRIBERS_PAGE_SIZE - 1) // SUBSCRIBERS_PAGE_SIZE)
@@ -2440,19 +2651,189 @@ async def cb_channel_subscribers(
                 f"{idx}. <b>{user_label}</b>\n"
                 f"    💳 {tariff_name} · 📅 {expiry_label}"
             )
+        lines.append("\nНажмите кнопку ниже, чтобы аннулировать подписку и удалить пользователя из канала:")
         text = "\n".join(lines)
 
+    if prefix_notice:
+        text = f"{prefix_notice}\n\n{text}"
+
+    await safe_edit_text(
+        message,
+        text,
+        reply_markup=channel_subscribers_kb(
+            channel.id,
+            subscriptions=subscriptions,
+            page=current_page,
+            total_pages=total_pages,
+        ),
+    )
+
+
+@router.callback_query(OwnerSubscribersCB.filter())
+async def cb_channel_subscribers(
+    callback: CallbackQuery,
+    callback_data: OwnerSubscribersCB,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    await state.clear()
+    user = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    if not await _require_platform_access(callback, session, user, settings, state=state):
+        return
+    channel = await db.get_owner_channel(session, callback_data.channel_id, user.id)
+    if channel is None:
+        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+        return
+
     if isinstance(callback.message, Message):
-        await safe_edit_text(
+        await _show_channel_subscribers_page(
             callback.message,
-            text,
-            reply_markup=channel_subscribers_kb(
-                channel.id,
-                page=current_page,
-                total_pages=total_pages,
-            ),
+            session,
+            channel,
+            page=callback_data.page,
         )
     await safe_answer_callback(callback)
+
+
+@router.callback_query(RevokeSubCB.filter())
+async def cb_revoke_subscription(
+    callback: CallbackQuery,
+    callback_data: RevokeSubCB,
+    bot: Bot,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    await state.clear()
+    owner = await db.upsert_user(
+        session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    if not await _require_platform_access(callback, session, owner, settings, state=state):
+        return
+
+    channel = await db.get_owner_channel(session, callback_data.channel_id, owner.id)
+    if channel is None:
+        await safe_answer_callback(callback, "Канал не найден.", show_alert=True)
+        return
+
+    subscription = await db.get_subscription_by_id(
+        session,
+        callback_data.subscription_id,
+        channel_id=channel.id,
+    )
+    now = utcnow()
+    is_active = (
+        subscription is not None
+        and subscription.status == SubscriptionStatus.ACTIVE.value
+        and (subscription.expires_at is None or subscription.expires_at > now)
+    )
+    if not is_active or subscription is None:
+        if isinstance(callback.message, Message):
+            await _show_channel_subscribers_page(
+                callback.message,
+                session,
+                channel,
+                page=callback_data.page,
+            )
+        await safe_answer_callback(
+            callback,
+            "Подписка уже не активна или не найдена.",
+            show_alert=True,
+        )
+        return
+
+    user_label = (
+        _format_user_label(subscription.user)
+        if subscription.user is not None
+        else f"Пользователь #{subscription.user_id}"
+    )
+
+    if not callback_data.confirm:
+        expiry_label = (
+            "Навсегда"
+            if subscription.expires_at is None
+            else f"до {format_datetime(subscription.expires_at)}"
+        )
+        text = (
+            "⚠️ <b>Подтверждение аннулирования подписки</b>\n\n"
+            f"Точно аннулировать подписку пользователя <b>{user_label}</b> "
+            f"на канал «<b>{escape_html(channel.title)}</b>» ({expiry_label}) "
+            "и удалить его из канала?"
+        )
+        if isinstance(callback.message, Message):
+            await safe_edit_text(
+                callback.message,
+                text,
+                reply_markup=revoke_subscription_confirm_kb(
+                    channel.id,
+                    subscription.id,
+                    page=callback_data.page,
+                ),
+            )
+        await safe_answer_callback(callback)
+        return
+
+    target_user = subscription.user
+    revoked = await db.revoke_subscription(
+        session,
+        callback_data.subscription_id,
+        channel.id,
+    )
+    if revoked is None:
+        if isinstance(callback.message, Message):
+            await _show_channel_subscribers_page(
+                callback.message,
+                session,
+                channel,
+                page=callback_data.page,
+            )
+        await safe_answer_callback(callback, "Подписка не найдена.", show_alert=True)
+        return
+
+    if target_user is not None:
+        await kick_user_from_channel(
+            bot,
+            tg_channel_id=channel.tg_channel_id,
+            tg_user_id=target_user.telegram_id,
+            subscription_id=revoked.id,
+        )
+        try:
+            await bot.send_message(
+                chat_id=target_user.telegram_id,
+                text=(
+                    f"🚫 Ваша подписка на канал «<b>{escape_html(channel.title)}</b>» "
+                    "аннулирована администратором."
+                ),
+            )
+        except (TelegramForbiddenError, TelegramBadRequest, TelegramAPIError) as exc:
+            logger.warning(
+                "Could not notify user=%s about revoked subscription=%s: %s",
+                target_user.telegram_id,
+                revoked.id,
+                exc,
+            )
+
+    if isinstance(callback.message, Message):
+        await _show_channel_subscribers_page(
+            callback.message,
+            session,
+            channel,
+            page=callback_data.page,
+            prefix_notice=(
+                f"🚫 Подписка пользователя <b>{user_label}</b> аннулирована, "
+                "пользователь удалён из канала."
+            ),
+        )
+    await safe_answer_callback(callback, "Подписка аннулирована.")
 
 
 # ---------------------------------------------------------------------------
@@ -2522,6 +2903,7 @@ async def _complete_manual_access_grant(
     tariff: Tariff | None = None,
     duration_days: int | None = None,
     edit: bool,
+    allow_stars: bool = True,
 ) -> None:
     if tariff is None:
         effective_days = 0 if duration_days is None else duration_days
@@ -2622,6 +3004,7 @@ async def _complete_manual_access_grant(
         channel,
         edit=edit,
         prefix_notice="\n".join(notice_lines),
+        allow_stars=allow_stars,
     )
 
 
@@ -2750,7 +3133,11 @@ async def process_grant_access_user(
         f"👤 Пользователь: <b>{_format_user_label(target_user)}</b>\n\n"
         "Шаг 2 из 2. Выберите <b>тариф</b> или <b>срок действия</b> ниже "
         "(либо отправьте число дней сообщением, <code>0</code> — навсегда):",
-        reply_markup=grant_access_options_kb(channel.id, tariffs),
+        reply_markup=grant_access_options_kb(
+            channel.id,
+            tariffs,
+            allow_stars=_is_super_admin(owner.telegram_id, settings),
+        ),
     )
 
 
@@ -2827,6 +3214,7 @@ async def cb_grant_access_by_tariff(
             target_user=target_user,
             tariff=tariff,
             edit=True,
+            allow_stars=_is_super_admin(owner.telegram_id, settings),
         )
     await safe_answer_callback(callback, "Доступ выдан!")
 
@@ -2891,6 +3279,7 @@ async def cb_grant_access_by_days(
             target_user=target_user,
             duration_days=callback_data.days,
             edit=True,
+            allow_stars=_is_super_admin(owner.telegram_id, settings),
         )
     await safe_answer_callback(callback, "Доступ выдан!")
 
@@ -3014,6 +3403,7 @@ async def process_grant_access_days_text(
         target_user=target_user,
         duration_days=days,
         edit=False,
+        allow_stars=_is_super_admin(owner.telegram_id, settings),
     )
 
 

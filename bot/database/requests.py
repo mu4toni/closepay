@@ -205,7 +205,11 @@ async def get_channel_by_id(
     *,
     include_tariffs: bool = False,
 ) -> Channel | None:
-    stmt = select(Channel).where(Channel.id == channel_id)
+    stmt = (
+        select(Channel)
+        .options(joinedload(Channel.owner))
+        .where(Channel.id == channel_id)
+    )
     if include_tariffs:
         stmt = stmt.options(selectinload(Channel.tariffs))
     return await session.scalar(stmt)
@@ -269,7 +273,10 @@ async def get_public_channels(
     """Return active, public channels that have at least one active tariff."""
     stmt = (
         select(Channel)
-        .options(selectinload(Channel.tariffs))
+        .options(
+            joinedload(Channel.owner),
+            selectinload(Channel.tariffs),
+        )
         .where(
             Channel.is_active.is_(True),
             Channel.is_public.is_(True),
@@ -597,6 +604,50 @@ async def create_or_extend_subscription(
     await session.commit()
     await session.refresh(subscription)
     return subscription, False
+
+
+async def get_subscription_by_id(
+    session: AsyncSession,
+    subscription_id: int,
+    *,
+    channel_id: int | None = None,
+) -> Subscription | None:
+    """Fetch a subscription by ID with user, channel, and tariff preloaded."""
+    stmt = (
+        select(Subscription)
+        .options(
+            joinedload(Subscription.user),
+            joinedload(Subscription.channel),
+            joinedload(Subscription.tariff),
+        )
+        .where(Subscription.id == subscription_id)
+    )
+    if channel_id is not None:
+        stmt = stmt.where(Subscription.channel_id == channel_id)
+    return await session.scalar(stmt)
+
+
+async def revoke_subscription(
+    session: AsyncSession,
+    subscription_id: int,
+    channel_id: int,
+    *,
+    now: datetime | None = None,
+) -> Subscription | None:
+    """Revoke a channel subscription immediately (status='expired', expires_at=now)."""
+    subscription = await get_subscription_by_id(
+        session,
+        subscription_id,
+        channel_id=channel_id,
+    )
+    if subscription is None:
+        return None
+
+    subscription.status = SubscriptionStatus.EXPIRED.value
+    subscription.expires_at = now or utcnow()
+    await session.commit()
+    await session.refresh(subscription)
+    return subscription
 
 
 async def get_user_subscriptions(session: AsyncSession, user_id: int) -> list[Subscription]:
@@ -1634,3 +1685,83 @@ async def pause_owner_channels(session: AsyncSession, owner_id: int) -> int:
     if paused > 0:
         await session.commit()
     return paused
+
+
+async def get_active_platform_subscriptions(
+    session: AsyncSession,
+    *,
+    limit: int = 10,
+    offset: int = 0,
+    now: datetime | None = None,
+) -> list[PlatformSubscription]:
+    """Fetch active, non-expired platform SaaS subscriptions with user & tariff preloaded."""
+    current_time = now or utcnow()
+    stmt = (
+        select(PlatformSubscription)
+        .options(
+            joinedload(PlatformSubscription.user),
+            joinedload(PlatformSubscription.tariff),
+        )
+        .where(
+            PlatformSubscription.status == SubscriptionStatus.ACTIVE.value,
+            or_(
+                PlatformSubscription.expires_at.is_(None),
+                PlatformSubscription.expires_at > current_time,
+            ),
+        )
+        .order_by(PlatformSubscription.id.desc())
+        .offset(max(0, offset))
+        .limit(max(1, limit))
+    )
+    result = await session.scalars(stmt)
+    return list(result.all())
+
+
+async def count_active_platform_subscriptions(
+    session: AsyncSession,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Count active, non-expired platform SaaS subscriptions."""
+    current_time = now or utcnow()
+    stmt = select(func.count(PlatformSubscription.id)).where(
+        PlatformSubscription.status == SubscriptionStatus.ACTIVE.value,
+        or_(
+            PlatformSubscription.expires_at.is_(None),
+            PlatformSubscription.expires_at > current_time,
+        ),
+    )
+    return int((await session.scalar(stmt)) or 0)
+
+
+async def revoke_platform_access(
+    session: AsyncSession,
+    user_id: int,
+    *,
+    pause_channels: bool = True,
+    now: datetime | None = None,
+) -> tuple[PlatformSubscription | None, int]:
+    """Revoke a user's platform SaaS access immediately and optionally pause their channels."""
+    current_time = now or utcnow()
+    stmt = (
+        select(PlatformSubscription)
+        .options(
+            joinedload(PlatformSubscription.user),
+            joinedload(PlatformSubscription.tariff),
+        )
+        .where(PlatformSubscription.user_id == user_id)
+    )
+    platform_sub = await session.scalar(stmt)
+    if platform_sub is None:
+        return None, 0
+
+    platform_sub.status = SubscriptionStatus.EXPIRED.value
+    platform_sub.expires_at = current_time
+    platform_sub.updated_at = current_time
+    await session.commit()
+    await session.refresh(platform_sub)
+
+    paused_count = 0
+    if pause_channels:
+        paused_count = await pause_owner_channels(session, user_id)
+    return platform_sub, paused_count

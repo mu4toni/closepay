@@ -1,0 +1,3866 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#060608" />
+  <meta name="color-scheme" content="dark" />
+  <title>CLOSEPAY</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: #060608;
+      --surface: #0D0D10;
+      --surface-elevated: #131317;
+      --surface-inset: #09090C;
+      --surface-hover: #18181D;
+      --text-primary: #FFFFFF;
+      --text-secondary: #8E8E93;
+      --text-tertiary: #6C6C72;
+      --border: rgba(255, 255, 255, 0.12);
+      --border-subtle: rgba(255, 255, 255, 0.07);
+      --border-strong: rgba(255, 255, 255, 0.28);
+      --accent-bg: #FFFFFF;
+      --accent-text: #000000;
+      --radius-xl: 22px;
+      --radius-lg: 18px;
+      --radius-md: 14px;
+      --radius-sm: 10px;
+      --radius-pill: 999px;
+      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+      --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+      --tabbar-height: 68px;
+      --safe-top: max(env(safe-area-inset-top, 0px), var(--tg-safe-area-inset-top, 0px));
+      --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--tg-safe-area-inset-bottom, 0px));
+      --content-safe-top: var(--tg-content-safe-area-inset-top, 0px);
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      min-height: 100%;
+      background-color: var(--bg);
+      color: var(--text-primary);
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      font-size: 15px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      overflow-x: hidden;
+      overscroll-behavior-y: none;
+    }
+
+    button,
+    input {
+      font: inherit;
+      color: inherit;
+    }
+
+    button {
+      border: none;
+      background: none;
+      padding: 0;
+      cursor: pointer;
+    }
+
+    button:focus-visible,
+    input:focus-visible,
+    [tabindex]:focus-visible {
+      outline: 2px solid #FFFFFF;
+      outline-offset: 2px;
+    }
+
+    .tabular {
+      font-variant-numeric: tabular-nums;
+      font-feature-settings: "tnum" 1, "cv05" 1;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    /* ------------------------------------------------------------------
+       Atmospheric Monochrome Glows + Fixed Film Grain Noise Overlay
+       ------------------------------------------------------------------ */
+
+    .ambient-layer {
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      overflow: hidden;
+      background-color: var(--bg);
+    }
+
+    .ambient-glow {
+      position: absolute;
+      border-radius: 50%;
+      pointer-events: none;
+      will-change: transform;
+    }
+
+    .ambient-glow--top {
+      width: 460px;
+      height: 460px;
+      top: -190px;
+      left: -130px;
+      background: radial-gradient(
+        circle,
+        rgba(255, 255, 255, 0.092) 0%,
+        rgba(255, 255, 255, 0.036) 38%,
+        rgba(255, 255, 255, 0.008) 60%,
+        transparent 74%
+      );
+    }
+
+    .ambient-glow--mid {
+      width: 400px;
+      height: 400px;
+      top: 30%;
+      right: -170px;
+      background: radial-gradient(
+        circle,
+        rgba(255, 255, 255, 0.082) 0%,
+        rgba(255, 255, 255, 0.026) 40%,
+        rgba(255, 255, 255, 0.006) 62%,
+        transparent 75%
+      );
+    }
+
+    .ambient-glow--bottom {
+      width: 360px;
+      height: 360px;
+      bottom: -130px;
+      left: 6%;
+      background: radial-gradient(
+        circle,
+        rgba(255, 255, 255, 0.068) 0%,
+        rgba(255, 255, 255, 0.02) 42%,
+        transparent 74%
+      );
+    }
+
+    /* Fixed film-grain noise layer using SVG feTurbulence fractalNoise (pure monochrome via saturate=0) */
+    .film-noise {
+      position: fixed;
+      inset: 0;
+      z-index: 900;
+      pointer-events: none;
+      opacity: 0.062;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' viewBox='0 0 180 180'%3E%3Cfilter id='n' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)'/%3E%3C/svg%3E");
+      background-repeat: repeat;
+      background-size: 180px 180px;
+    }
+
+    /* ------------------------------------------------------------------
+       App Shell & Header
+       ------------------------------------------------------------------ */
+
+    .app-shell {
+      position: relative;
+      z-index: 1;
+      max-width: 520px;
+      margin: 0 auto;
+      min-height: 100vh;
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      padding-bottom: calc(var(--tabbar-height) + var(--safe-bottom) + 24px);
+    }
+
+    .app-header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: calc(12px + var(--safe-top) + var(--content-safe-top)) 16px 12px;
+      background: rgba(6, 6, 8, 0.78);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      flex-shrink: 0;
+      display: block;
+    }
+
+    .brand-wordmark {
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.2em;
+      color: var(--text-primary);
+      text-transform: uppercase;
+      line-height: 1;
+      white-space: nowrap;
+    }
+
+    .header-user {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .role-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: var(--radius-pill);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      white-space: nowrap;
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      background: rgba(255, 255, 255, 0.04);
+      transition: background-color 180ms var(--ease-out), color 180ms var(--ease-out), border-color 180ms var(--ease-out);
+    }
+
+    .role-badge--pro {
+      background: var(--accent-bg);
+      color: var(--accent-text);
+      border-color: var(--accent-bg);
+    }
+
+    .user-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 3px 9px 3px 3px;
+      border-radius: var(--radius-pill);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      max-width: 152px;
+    }
+
+    .user-avatar {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: var(--surface-elevated);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-primary);
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+
+    .user-avatar img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      filter: grayscale(100%) contrast(1.06);
+      display: block;
+    }
+
+    .user-name {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* ------------------------------------------------------------------
+       Main Content & Views
+       ------------------------------------------------------------------ */
+
+    .main-content {
+      flex: 1;
+      padding: 18px 16px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .view-panel {
+      display: none;
+      flex-direction: column;
+      gap: 16px;
+      animation: viewFadeIn 240ms var(--ease-out);
+    }
+
+    .view-panel.is-active {
+      display: flex;
+    }
+
+    @keyframes viewFadeIn {
+      from {
+        opacity: 0;
+        transform: translateY(6px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    .section-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .section-kicker {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+      margin-bottom: 4px;
+    }
+
+    .section-title-row {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+    }
+
+    .section-title {
+      margin: 0;
+      font-size: 26px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      line-height: 1.12;
+      color: var(--text-primary);
+    }
+
+    .count-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 24px;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .icon-btn {
+      width: 44px;
+      height: 44px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text-primary);
+      flex-shrink: 0;
+      transition: transform 140ms var(--ease-out), background-color 140ms var(--ease-out), border-color 140ms var(--ease-out);
+    }
+
+    .icon-btn:active {
+      transform: scale(0.94);
+      background: var(--surface-hover);
+    }
+
+    .icon-btn.is-spinning svg {
+      animation: spin 750ms linear infinite;
+    }
+
+    @keyframes spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    /* ------------------------------------------------------------------
+       Segmented Control
+       ------------------------------------------------------------------ */
+
+    .segmented {
+      display: grid;
+      grid-auto-flow: column;
+      grid-auto-columns: 1fr;
+      padding: 3px;
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      gap: 3px;
+    }
+
+    .segmented-btn {
+      min-height: 38px;
+      padding: 0 10px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out), transform 120ms var(--ease-out);
+    }
+
+    .segmented-btn.is-active {
+      background: var(--accent-bg);
+      color: var(--accent-text);
+      font-weight: 600;
+    }
+
+    .segmented-btn:active {
+      transform: scale(0.98);
+    }
+
+    /* ------------------------------------------------------------------
+       Cards & Typography Primitives
+       ------------------------------------------------------------------ */
+
+    .card {
+      position: relative;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      overflow: hidden;
+    }
+
+    .card--hero {
+      padding: 20px;
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.045) 0%, rgba(13, 13, 16, 0.96) 52%), var(--surface);
+    }
+
+    .card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-primary);
+    }
+
+    .status-pill--muted {
+      color: var(--text-secondary);
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.14);
+      flex-shrink: 0;
+    }
+
+    .status-dot--off {
+      background: transparent;
+      border: 1.5px solid rgba(255, 255, 255, 0.36);
+      box-shadow: none;
+    }
+
+    .meta-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 9px;
+      border-radius: var(--radius-pill);
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border-subtle);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      line-height: 1.25;
+      color: var(--text-primary);
+      word-break: break-word;
+    }
+
+    .card-subtitle {
+      margin: 0;
+      font-size: 13px;
+      color: var(--text-secondary);
+      line-height: 1.45;
+    }
+
+    /* Countdown / Time inset block */
+    .time-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      background: var(--surface-inset);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .time-box-label {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+      margin-bottom: 3px;
+    }
+
+    .time-box-value {
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+      line-height: 1.2;
+    }
+
+    .time-box-value--muted {
+      color: var(--text-secondary);
+      font-size: 15px;
+    }
+
+    .time-box-date {
+      font-size: 12px;
+      color: var(--text-secondary);
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    /* ------------------------------------------------------------------
+       Buttons (Strict Monochrome — Inverse White Primary, Hairline Secondary)
+       ------------------------------------------------------------------ */
+
+    .btn-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .btn {
+      min-height: 46px;
+      padding: 0 16px;
+      border-radius: var(--radius-md);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.005em;
+      white-space: nowrap;
+      transition: transform 130ms var(--ease-out), opacity 140ms var(--ease-out), background-color 150ms var(--ease-out), border-color 150ms var(--ease-out);
+      user-select: none;
+    }
+
+    .btn:active:not(:disabled) {
+      transform: scale(0.97);
+    }
+
+    .btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    .btn--full {
+      width: 100%;
+    }
+
+    .btn--grow {
+      flex: 1;
+    }
+
+    .btn--primary {
+      background: var(--accent-bg);
+      color: var(--accent-text);
+    }
+
+    .btn--primary:hover:not(:disabled) {
+      background: #EDEDED;
+    }
+
+    .btn--secondary {
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text-primary);
+      border: 1px solid var(--border);
+    }
+
+    .btn--secondary:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.09);
+      border-color: var(--border-strong);
+    }
+
+    .btn--ghost {
+      background: transparent;
+      color: var(--text-secondary);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .btn--compact {
+      min-height: 40px;
+      padding: 0 13px;
+      font-size: 13px;
+      border-radius: 11px;
+    }
+
+    .btn--revoke {
+      min-height: 44px;
+      padding: 0 12px;
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: 11px;
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text-primary);
+      border: 1px dashed rgba(255, 255, 255, 0.28);
+    }
+
+    .btn--revoke:active:not(:disabled) {
+      background: rgba(255, 255, 255, 0.11);
+    }
+
+    /* ------------------------------------------------------------------
+       KPI Grid & Owner Dashboard
+       ------------------------------------------------------------------ */
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .kpi-grid--2 {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .kpi-tile {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 13px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
+    }
+
+    .kpi-label {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .kpi-value {
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      color: var(--text-primary);
+      line-height: 1.15;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .kpi-sub {
+      font-size: 11px;
+      color: var(--text-tertiary);
+    }
+
+    .channel-metrics {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 14px;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    .channel-metric-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .channel-metric-item strong {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .chip-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .mini-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: var(--radius-pill);
+      background: var(--surface-inset);
+      border: 1px solid var(--border-subtle);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .mini-chip strong {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    /* ------------------------------------------------------------------
+       Paywall & Selectable Tariff Cards
+       ------------------------------------------------------------------ */
+
+    .feature-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .feature-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      font-size: 13.5px;
+      color: var(--text-secondary);
+      line-height: 1.4;
+    }
+
+    .feature-icon {
+      width: 20px;
+      height: 20px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.04);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-primary);
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    .notice-bar {
+      padding: 11px 13px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-inset);
+      border: 1px solid var(--border);
+      font-size: 13px;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+
+    .tariff-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .tariff-option {
+      width: 100%;
+      text-align: left;
+      padding: 15px 16px;
+      border-radius: var(--radius-lg);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      min-height: 68px;
+      transition: border-color 150ms var(--ease-out), background-color 150ms var(--ease-out), transform 120ms var(--ease-out);
+    }
+
+    .tariff-option:active {
+      transform: scale(0.985);
+    }
+
+    .tariff-option.is-selected {
+      border-color: #FFFFFF;
+      background: var(--surface-elevated);
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35);
+    }
+
+    .tariff-option-left {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .radio-dot {
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      border: 1.5px solid rgba(255, 255, 255, 0.32);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      margin-top: 2px;
+      transition: border-color 150ms var(--ease-out);
+    }
+
+    .tariff-option.is-selected .radio-dot {
+      border-color: #FFFFFF;
+    }
+
+    .tariff-option.is-selected .radio-dot::after {
+      content: "";
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #FFFFFF;
+    }
+
+    .tariff-option-name {
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text-primary);
+      line-height: 1.25;
+      margin-bottom: 3px;
+    }
+
+    .tariff-option-meta {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      line-height: 1.35;
+    }
+
+    .tariff-option-price {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      color: var(--text-primary);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    /* ------------------------------------------------------------------
+       Owner Tariff Row + iOS Monochrome Switch & Subscriber Row
+       ------------------------------------------------------------------ */
+
+    .list-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .item-row {
+      padding: 13px 14px;
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .item-row-info {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .item-row-title {
+      font-size: 14.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      margin-bottom: 3px;
+    }
+
+    .item-row-sub {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 8px;
+    }
+
+    /* iOS Monochrome Switch */
+    .switch-wrap {
+      min-width: 48px;
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: flex-end;
+      flex-shrink: 0;
+    }
+
+    .switch {
+      position: relative;
+      width: 46px;
+      height: 28px;
+      border-radius: var(--radius-pill);
+      background: rgba(255, 255, 255, 0.14);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      transition: background-color 180ms var(--ease-out), border-color 180ms var(--ease-out);
+      flex-shrink: 0;
+    }
+
+    .switch::after {
+      content: "";
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      background: #8E8E93;
+      transition: transform 200ms var(--ease-spring), background-color 180ms var(--ease-out);
+    }
+
+    .switch[aria-checked="true"] {
+      background: #FFFFFF;
+      border-color: #FFFFFF;
+    }
+
+    .switch[aria-checked="true"]::after {
+      transform: translateX(18px);
+      background: #000000;
+    }
+
+    .switch:disabled {
+      opacity: 0.45;
+      cursor: wait;
+    }
+
+    /* ------------------------------------------------------------------
+       Forms (Create Tariff inside Channel Sheet)
+       ------------------------------------------------------------------ */
+
+    .form-card {
+      padding: 15px;
+      border-radius: var(--radius-md);
+      background: var(--surface-inset);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 13px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .field-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .input {
+      width: 100%;
+      min-height: 46px;
+      padding: 0 14px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text-primary);
+      font-size: 15px;
+      transition: border-color 150ms var(--ease-out), background-color 150ms var(--ease-out);
+    }
+
+    .input::placeholder {
+      color: var(--text-tertiary);
+    }
+
+    .input:focus {
+      outline: none;
+      border-color: #FFFFFF;
+      background: var(--surface-elevated);
+    }
+
+    .preset-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .preset-chip {
+      min-height: 36px;
+      padding: 0 11px;
+      border-radius: var(--radius-pill);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      transition: background-color 130ms var(--ease-out), color 130ms var(--ease-out), border-color 130ms var(--ease-out), transform 110ms var(--ease-out);
+    }
+
+    .preset-chip:active {
+      transform: scale(0.96);
+    }
+
+    .preset-chip.is-active {
+      background: #FFFFFF;
+      color: #000000;
+      border-color: #FFFFFF;
+      font-weight: 600;
+    }
+
+    .field-hint {
+      font-size: 12px;
+      color: var(--text-secondary);
+      line-height: 1.4;
+    }
+
+    .field-hint strong {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    /* ------------------------------------------------------------------
+       Catalog Row (Optional Public Channels)
+       ------------------------------------------------------------------ */
+
+    .section-divider-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 8px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    .section-divider-title {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+    }
+
+    .catalog-item {
+      width: 100%;
+      text-align: left;
+      padding: 14px 15px;
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 120ms var(--ease-out);
+    }
+
+    .catalog-item:active {
+      transform: scale(0.985);
+      background: var(--surface-elevated);
+    }
+
+    /* ------------------------------------------------------------------
+       Skeletons & Empty States
+       ------------------------------------------------------------------ */
+
+    .skeleton-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .skeleton-card {
+      background: var(--surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .skel {
+      position: relative;
+      overflow: hidden;
+      background: #141419;
+      border-radius: 8px;
+    }
+
+    .skel::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(
+        90deg,
+        transparent 0%,
+        rgba(255, 255, 255, 0.065) 50%,
+        transparent 100%
+      );
+      transform: translateX(-100%);
+      animation: shimmer 1.45s infinite linear;
+    }
+
+    @keyframes shimmer {
+      100% {
+        transform: translateX(100%);
+      }
+    }
+
+    .skel-line { height: 14px; }
+    .skel-title { height: 22px; width: 62%; }
+    .skel-box { height: 56px; border-radius: 12px; }
+    .skel-btn { height: 46px; border-radius: 14px; }
+
+    .empty-state {
+      padding: 36px 20px;
+      border-radius: var(--radius-lg);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 12px;
+    }
+
+    .empty-emblem {
+      width: 52px;
+      height: 52px;
+      border-radius: 50%;
+      border: 1px solid var(--border);
+      background: var(--surface-inset);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-primary);
+      margin-bottom: 2px;
+    }
+
+    .empty-title {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 600;
+      color: var(--text-primary);
+      letter-spacing: -0.015em;
+    }
+
+    .empty-desc {
+      margin: 0;
+      max-width: 300px;
+      font-size: 13.5px;
+      color: var(--text-secondary);
+      line-height: 1.5;
+    }
+
+    /* ------------------------------------------------------------------
+       iOS Bottom Tab Bar
+       ------------------------------------------------------------------ */
+
+    .tabbar {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 60;
+      background: rgba(13, 13, 16, 0.84);
+      backdrop-filter: blur(22px);
+      -webkit-backdrop-filter: blur(22px);
+      border-top: 1px solid var(--border);
+      padding: 8px 16px calc(8px + var(--safe-bottom));
+    }
+
+    .tabbar-inner {
+      max-width: 488px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+    }
+
+    .tab-item {
+      min-height: 50px;
+      border-radius: var(--radius-md);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      color: var(--text-secondary);
+      position: relative;
+      transition: color 160ms var(--ease-out), background-color 160ms var(--ease-out), transform 120ms var(--ease-out);
+    }
+
+    .tab-item:active {
+      transform: scale(0.96);
+    }
+
+    .tab-item.is-active {
+      color: var(--text-primary);
+      background: rgba(255, 255, 255, 0.08);
+    }
+
+    .tab-label {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      line-height: 1;
+    }
+
+    .tab-pro-dot {
+      position: absolute;
+      top: 9px;
+      right: calc(50% - 17px);
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      opacity: 0;
+      transition: opacity 180ms var(--ease-out);
+    }
+
+    .tab-pro-dot.is-visible {
+      opacity: 1;
+    }
+
+    /* ------------------------------------------------------------------
+       Bottom Sheet Modal System
+       ------------------------------------------------------------------ */
+
+    .sheet-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 120;
+      background: rgba(0, 0, 0, 0.74);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 220ms var(--ease-out);
+    }
+
+    .sheet-backdrop.is-open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .sheet-dialog {
+      width: 100%;
+      max-width: 520px;
+      max-height: 90vh;
+      max-height: 90dvh;
+      background: #0A0A0D;
+      border-top: 1px solid rgba(255, 255, 255, 0.16);
+      border-left: 1px solid var(--border-subtle);
+      border-right: 1px solid var(--border-subtle);
+      border-radius: 24px 24px 0 0;
+      display: flex;
+      flex-direction: column;
+      transform: translateY(32px);
+      transition: transform 320ms var(--ease-out);
+      overflow: hidden;
+      padding-bottom: var(--safe-bottom);
+    }
+
+    .sheet-backdrop.is-open .sheet-dialog {
+      transform: translateY(0);
+    }
+
+    .sheet-handle {
+      width: 38px;
+      height: 4px;
+      border-radius: var(--radius-pill);
+      background: rgba(255, 255, 255, 0.22);
+      margin: 10px auto 4px;
+      flex-shrink: 0;
+    }
+
+    .sheet-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 16px 14px;
+      border-bottom: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+
+    .sheet-header-text {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .sheet-kicker {
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+      margin-bottom: 2px;
+    }
+
+    .sheet-title {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .sheet-header-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .sheet-body {
+      padding: 16px;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* SBP Waiting / Result Center Layout */
+    .payment-stage {
+      padding: 14px 4px 6px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 14px;
+    }
+
+    .pulse-ring {
+      position: relative;
+      width: 68px;
+      height: 68px;
+      border-radius: 50%;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-primary);
+    }
+
+    .pulse-ring--waiting::before {
+      content: "";
+      position: absolute;
+      inset: -6px;
+      border-radius: 50%;
+      border: 1.5px solid transparent;
+      border-top-color: #FFFFFF;
+      border-right-color: rgba(255, 255, 255, 0.35);
+      animation: spin 1.15s linear infinite;
+    }
+
+    .pulse-ring--done {
+      background: #FFFFFF;
+      color: #000000;
+      border-color: #FFFFFF;
+    }
+
+    .payment-amount {
+      font-size: 36px;
+      font-weight: 700;
+      letter-spacing: -0.035em;
+      line-height: 1.05;
+      color: var(--text-primary);
+    }
+
+    .payment-meta {
+      font-size: 14px;
+      color: var(--text-secondary);
+      max-width: 310px;
+      line-height: 1.45;
+    }
+
+    .poll-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: var(--radius-pill);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .poll-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      animation: softPulse 1.5s ease-in-out infinite;
+    }
+
+    @keyframes softPulse {
+      0%, 100% { opacity: 0.28; transform: scale(0.85); }
+      50% { opacity: 1; transform: scale(1.1); }
+    }
+
+    /* ------------------------------------------------------------------
+       Toast Notification
+       ------------------------------------------------------------------ */
+
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: calc(var(--tabbar-height) + var(--safe-bottom) + 14px);
+      z-index: 300;
+      transform: translate(-50%, 18px);
+      opacity: 0;
+      pointer-events: none;
+      max-width: calc(100vw - 32px);
+      padding: 11px 16px;
+      border-radius: var(--radius-pill);
+      background: #FFFFFF;
+      color: #000000;
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: -0.005em;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+      transition: transform 220ms var(--ease-out), opacity 220ms var(--ease-out);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .toast--subtle {
+      background: #16161B;
+      color: #FFFFFF;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+    }
+
+    .toast.is-visible {
+      opacity: 1;
+      transform: translate(-50%, 0);
+    }
+
+    /* ------------------------------------------------------------------
+       Reduced Motion Accessibility
+       ------------------------------------------------------------------ */
+
+    @media (prefers-reduced-motion: reduce) {
+      *,
+      *::before,
+      *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- Monochrome white ambient glows -->
+  <div class="ambient-layer" aria-hidden="true">
+    <div class="ambient-glow ambient-glow--top"></div>
+    <div class="ambient-glow ambient-glow--mid"></div>
+    <div class="ambient-glow ambient-glow--bottom"></div>
+  </div>
+
+  <!-- Fixed monochrome film-grain SVG fractalNoise overlay -->
+  <div class="film-noise" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="app-header">
+      <div class="brand" aria-label="CLOSEPAY">
+        <svg class="brand-mark" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <rect x="2" y="2" width="28" height="28" rx="8" stroke="#FFFFFF" stroke-width="1.5" stroke-opacity="0.22" fill="#0D0D10" />
+          <path d="M11.5 14V11.8C11.5 9.31472 13.5147 7.3 16 7.3C18.4853 7.3 20.5 9.31472 20.5 11.8V14" stroke="#FFFFFF" stroke-width="1.75" stroke-linecap="round" />
+          <rect x="8.8" y="13.8" width="14.4" height="10.9" rx="3.2" stroke="#FFFFFF" stroke-width="1.75" />
+          <circle cx="16" cy="18.6" r="1.65" fill="#FFFFFF" />
+          <path d="M16 20.2V22.1" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" />
+        </svg>
+        <span class="brand-wordmark">CLOSEPAY</span>
+      </div>
+
+      <div class="header-user">
+        <span id="roleBadge" class="role-badge">SUBSCRIBER</span>
+        <div class="user-chip" id="userChip">
+          <span class="user-avatar" id="userAvatar" aria-hidden="true">U</span>
+          <span class="user-name" id="userName">Пользователь</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Views -->
+    <main class="main-content" id="mainContent">
+      <!-- Tab 1: Subscriptions -->
+      <section id="viewSubscriptions" class="view-panel is-active" aria-label="Подписки">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">Ваши доступы</div>
+            <div class="section-title-row">
+              <h1 class="section-title">Подписки</h1>
+              <span id="subsCountPill" class="count-pill tabular" hidden>0</span>
+            </div>
+          </div>
+          <button type="button" id="btnRefreshSubs" class="icon-btn" aria-label="Обновить подписки">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <polyline points="21 3 21 9 15 9" />
+            </svg>
+          </button>
+        </div>
+
+        <div id="subsFilterWrap" hidden>
+          <div class="segmented" role="tablist" aria-label="Фильтр подписок">
+            <button type="button" class="segmented-btn is-active" data-subs-filter="all" role="tab" aria-selected="true">Все</button>
+            <button type="button" class="segmented-btn" data-subs-filter="active" role="tab" aria-selected="false">Активные</button>
+            <button type="button" class="segmented-btn" data-subs-filter="expired" role="tab" aria-selected="false">Истёкшие</button>
+          </div>
+        </div>
+
+        <div id="subsContainer"></div>
+        <div id="catalogContainer" hidden></div>
+      </section>
+
+      <!-- Tab 2: Owner Cabinet -->
+      <section id="viewCabinet" class="view-panel" aria-label="Кабинет владельца">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker" id="cabinetKicker">Платформа</div>
+            <div class="section-title-row">
+              <h1 class="section-title">Кабинет</h1>
+              <span id="channelsCountPill" class="count-pill tabular" hidden>0</span>
+            </div>
+          </div>
+          <button type="button" id="btnRefreshCabinet" class="icon-btn" aria-label="Обновить кабинет">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <polyline points="21 3 21 9 15 9" />
+            </svg>
+          </button>
+        </div>
+
+        <div id="cabinetContainer"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- iOS Bottom Tab Bar -->
+  <nav class="tabbar" aria-label="Основная навигация">
+    <div class="tabbar-inner">
+      <button type="button" class="tab-item is-active" data-tab="subscriptions" aria-current="page">
+        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" />
+        </svg>
+        <span class="tab-label">Подписки</span>
+      </button>
+
+      <button type="button" class="tab-item" data-tab="cabinet">
+        <span id="cabinetProDot" class="tab-pro-dot" aria-hidden="true"></span>
+        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7" rx="1.8" />
+          <rect x="14" y="3" width="7" height="7" rx="1.8" />
+          <rect x="3" y="14" width="7" height="7" rx="1.8" />
+          <rect x="14" y="14" width="7" height="7" rx="1.8" />
+        </svg>
+        <span class="tab-label">Кабинет</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- Unified Bottom Sheet Modal -->
+  <div id="sheetBackdrop" class="sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="sheetTitle" hidden>
+    <div class="sheet-dialog" id="sheetDialog">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-header">
+        <div class="sheet-header-text">
+          <div class="sheet-kicker" id="sheetKicker">CLOSEPAY</div>
+          <h2 class="sheet-title" id="sheetTitle">Оплата</h2>
+        </div>
+        <div class="sheet-header-actions" id="sheetHeaderActions"></div>
+      </div>
+      <div class="sheet-body" id="sheetBody"></div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (() => {
+      "use strict";
+
+      /* ------------------------------------------------------------------
+         1. Telegram WebApp SDK Setup & Haptics
+         ------------------------------------------------------------------ */
+
+      const tg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
+
+      function initTelegramChrome() {
+        if (!tg) return;
+        try { tg.ready(); } catch (_) {}
+        try { tg.expand(); } catch (_) {}
+        try { tg.setHeaderColor("#060608"); } catch (_) {}
+        try { tg.setBackgroundColor("#060608"); } catch (_) {}
+        try {
+          if (typeof tg.setBottomBarColor === "function") {
+            tg.setBottomBarColor("#060608");
+          }
+        } catch (_) {}
+      }
+
+      const haptic = {
+        impact(style = "light") {
+          try { tg?.HapticFeedback?.impactOccurred?.(style); } catch (_) {}
+        },
+        selection() {
+          try { tg?.HapticFeedback?.selectionChanged?.(); } catch (_) {}
+        },
+        notify(type = "success") {
+          try { tg?.HapticFeedback?.notificationOccurred?.(type); } catch (_) {}
+        },
+      };
+
+      function openTelegramUrl(url) {
+        if (typeof url !== "string" || !/^https:\/\/t\.me\//i.test(url.trim())) {
+          showToast("Некорректная ссылка Telegram", true);
+          return;
+        }
+        const safeUrl = url.trim();
+        if (tg && typeof tg.openTelegramLink === "function") {
+          try {
+            tg.openTelegramLink(safeUrl);
+            return;
+          } catch (_) {}
+        }
+        window.open(safeUrl, "_blank", "noopener,noreferrer");
+      }
+
+      function openExternalUrl(url) {
+        if (typeof url !== "string" || !/^https?:\/\//i.test(url.trim())) {
+          showToast("Некорректная платёжная ссылка", true);
+          return;
+        }
+        const safeUrl = url.trim();
+        if (tg && typeof tg.openLink === "function") {
+          try {
+            tg.openLink(safeUrl);
+            return;
+          } catch (_) {}
+        }
+        window.open(safeUrl, "_blank", "noopener,noreferrer");
+      }
+
+      function askConfirm(message) {
+        return new Promise((resolve) => {
+          if (tg && typeof tg.showConfirm === "function") {
+            try {
+              tg.showConfirm(message, (confirmed) => resolve(Boolean(confirmed)));
+              return;
+            } catch (_) {}
+          }
+          resolve(window.confirm(message));
+        });
+      }
+
+      /* ------------------------------------------------------------------
+         2. Formatting, Sanitization & Flexible Duration Parser
+         ------------------------------------------------------------------ */
+
+      const MINUTES_PER_DAY = 1440;
+      const MINUTES_PER_MONTH = 30 * MINUTES_PER_DAY;
+      const MAX_DURATION_MONTHS = 120;
+      const MAX_DURATION_DAYS = 3650;
+      const MAX_DURATION_MINUTES = 525600;
+
+      const ZERO_ONLY_RE = /^0+$/;
+      const DURATION_SPACED_RE = /^\s*(\d+)\s*(?:мес\.?|м|mo(?:nths?)?|m)?\s+(\d+)\s*(?:дн\.?|д|days?|d)?\s+(\d+)\s*(?:мин\.?|м|min(?:utes?)?)?\s*$/i;
+      const DURATION_COMPACT_RE = /^\s*(\d+)\s*(?:мес\.?|м)\s*(\d+)\s*(?:дн\.?|д)\s*(\d+)\s*(?:мин\.?|м)\s*$/i;
+
+      function parseDurationInput(raw) {
+        if (typeof raw !== "string") return null;
+        const cleaned = raw.trim();
+        if (!cleaned) return null;
+        if (ZERO_ONLY_RE.test(cleaned)) return 0;
+
+        const match = DURATION_SPACED_RE.exec(cleaned) || DURATION_COMPACT_RE.exec(cleaned);
+        if (!match) return null;
+
+        const months = Number.parseInt(match[1], 10);
+        const days = Number.parseInt(match[2], 10);
+        const minutes = Number.parseInt(match[3], 10);
+
+        if (
+          Number.isNaN(months) || Number.isNaN(days) || Number.isNaN(minutes) ||
+          months < 0 || days < 0 || minutes < 0 ||
+          months > MAX_DURATION_MONTHS ||
+          days > MAX_DURATION_DAYS ||
+          minutes > MAX_DURATION_MINUTES
+        ) {
+          return null;
+        }
+
+        return (months * MINUTES_PER_MONTH) + (days * MINUTES_PER_DAY) + minutes;
+      }
+
+      function formatDuration(totalMinutes) {
+        const mins = Number(totalMinutes || 0);
+        if (!Number.isFinite(mins) || mins <= 0) return "Навсегда";
+
+        const months = Math.floor(mins / MINUTES_PER_MONTH);
+        const rem = mins % MINUTES_PER_MONTH;
+        const days = Math.floor(rem / MINUTES_PER_DAY);
+        const minutes = rem % MINUTES_PER_DAY;
+
+        const parts = [];
+        if (months > 0) parts.push(`${months} мес.`);
+        if (days > 0) parts.push(`${days} дн.`);
+        if (minutes > 0) parts.push(`${minutes} мин.`);
+        return parts.length ? parts.join(" ") : "Навсегда";
+      }
+
+      function resolveTariffMinutes(tariff) {
+        if (!tariff) return 0;
+        if (Number(tariff.duration_minutes) > 0) return Number(tariff.duration_minutes);
+        if (Number(tariff.duration_days) > 0) return Number(tariff.duration_days) * MINUTES_PER_DAY;
+        return 0;
+      }
+
+      function escapeHtml(value) {
+        return String(value ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      function formatRub(amount) {
+        const num = Number(amount || 0);
+        return `${new Intl.NumberFormat("ru-RU").format(Math.round(num))} ₽`;
+      }
+
+      function parseIsoDate(raw) {
+        if (!raw) return null;
+        const str = String(raw).trim();
+        if (!str) return null;
+        // Backend stores naive UTC timestamps; ensure trailing Z if no timezone offset is present
+        const normalized = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(str) ? str : `${str}Z`;
+        const date = new Date(normalized);
+        return Number.isNaN(date.getTime()) ? null : date;
+      }
+
+      function formatShortDate(raw) {
+        const date = raw instanceof Date ? raw : parseIsoDate(raw);
+        if (!date) return "Навсегда";
+        const pad = (n) => String(n).padStart(2, "0");
+        return `${pad(date.getDate())}.${pad(date.getMonth() + 1)}.${date.getFullYear()}`;
+      }
+
+      function formatDateTime(raw) {
+        const date = raw instanceof Date ? raw : parseIsoDate(raw);
+        if (!date) return "Навсегда";
+        const pad = (n) => String(n).padStart(2, "0");
+        return `${pad(date.getDate())}.${pad(date.getMonth() + 1)}.${date.getFullYear()} · ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+      }
+
+      function formatRemaining(isoStr) {
+        if (!isoStr) return { text: "Бессрочно", expired: false };
+        const target = parseIsoDate(isoStr);
+        if (!target) return { text: "Бессрочно", expired: false };
+
+        const diffMs = target.getTime() - Date.now();
+        if (diffMs <= 0) return { text: "Срок истёк", expired: true };
+
+        const totalSec = Math.floor(diffMs / 1000);
+        const days = Math.floor(totalSec / 86400);
+        const hours = Math.floor((totalSec % 86400) / 3600);
+        const mins = Math.floor((totalSec % 3600) / 60);
+        const secs = totalSec % 60;
+        const pad = (n) => String(n).padStart(2, "0");
+
+        if (days > 0) {
+          return { text: `${days}д ${pad(hours)}ч ${pad(mins)}м`, expired: false };
+        }
+        return { text: `${pad(hours)}ч ${pad(mins)}м ${pad(secs)}с`, expired: false };
+      }
+
+      function isSubscriptionActive(sub) {
+        if (!sub || sub.status !== "active") return false;
+        if (!sub.expires_at) return true;
+        const dt = parseIsoDate(sub.expires_at);
+        return dt ? dt.getTime() > Date.now() : true;
+      }
+
+      async function copyText(text) {
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            await navigator.clipboard.writeText(text);
+            return true;
+          }
+        } catch (_) {}
+        try {
+          const area = document.createElement("textarea");
+          area.value = text;
+          area.setAttribute("readonly", "");
+          area.style.position = "fixed";
+          area.style.opacity = "0";
+          document.body.appendChild(area);
+          area.select();
+          const ok = document.execCommand("copy");
+          document.body.removeChild(area);
+          return ok;
+        } catch (_) {
+          return false;
+        }
+      }
+
+      function parseDeepLinkChannelId() {
+        const candidates = [];
+        if (tg?.initDataUnsafe?.start_param) {
+          candidates.push(String(tg.initDataUnsafe.start_param));
+        }
+        const search = new URLSearchParams(window.location.search);
+        for (const key of ["tgWebAppStartParam", "startapp", "start", "channel_id"]) {
+          if (search.has(key)) candidates.push(String(search.get(key)));
+        }
+        if (window.location.hash) {
+          const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+          for (const key of ["tgWebAppStartParam", "startapp"]) {
+            if (hashParams.has(key)) candidates.push(String(hashParams.get(key)));
+          }
+        }
+        for (const raw of candidates) {
+          const cleaned = raw.trim();
+          const chMatch = /^ch_(\d+)$/i.exec(cleaned);
+          if (chMatch) return Number.parseInt(chMatch[1], 10);
+          if (/^\d+$/.test(cleaned) && search.has("channel_id")) {
+            return Number.parseInt(cleaned, 10);
+          }
+        }
+        return null;
+      }
+
+      /* ------------------------------------------------------------------
+         3. Application State & API Layer
+         ------------------------------------------------------------------ */
+
+      const state = {
+        loading: true,
+        error: null,
+        activeTab: "subscriptions",
+        subsFilter: "all",
+        botUsername: "",
+        user: null,
+        hasPlatformAccess: false,
+        platformSubscription: null,
+        platformTariffs: [],
+        selectedPlatformTariffId: null,
+        subscriptions: [],
+        ownerChannels: [],
+        publicChannels: [],
+        deepLinkChannelId: parseDeepLinkChannelId(),
+        deepLinkHandled: false,
+
+        // Active sheet state
+        sheet: {
+          open: false,
+          type: null, // 'channel_pay' | 'payment_pending' | 'owner_channel'
+          data: null,
+        },
+      };
+
+      let pollTimerId = null;
+      let countdownTimerId = null;
+      let toastTimerId = null;
+
+      function getInitData() {
+        return (tg && typeof tg.initData === "string") ? tg.initData : "";
+      }
+
+      async function apiRequest(path, options = {}) {
+        const initData = getInitData();
+        const headers = {
+          Accept: "application/json",
+          ...(options.body ? { "Content-Type": "application/json" } : {}),
+          ...(initData ? {
+            "X-Telegram-Init-Data": initData,
+            Authorization: `tma ${initData}`,
+          } : {}),
+          ...(options.headers || {}),
+        };
+
+        const response = await fetch(path, {
+          method: options.method || "GET",
+          headers,
+          body: options.body ? JSON.stringify(options.body) : undefined,
+        });
+
+        let payload = null;
+        try {
+          payload = await response.json();
+        } catch (_) {
+          payload = null;
+        }
+
+        if (!response.ok) {
+          const detail = payload?.detail || payload?.message || `Ошибка сервера (${response.status})`;
+          const err = new Error(typeof detail === "string" ? detail : "Ошибка запроса");
+          err.status = response.status;
+          throw err;
+        }
+
+        return payload;
+      }
+
+      /* ------------------------------------------------------------------
+         4. Toast & Header Rendering
+         ------------------------------------------------------------------ */
+
+      const el = {
+        roleBadge: document.getElementById("roleBadge"),
+        userAvatar: document.getElementById("userAvatar"),
+        userName: document.getElementById("userName"),
+        viewSubscriptions: document.getElementById("viewSubscriptions"),
+        viewCabinet: document.getElementById("viewCabinet"),
+        subsCountPill: document.getElementById("subsCountPill"),
+        subsFilterWrap: document.getElementById("subsFilterWrap"),
+        subsContainer: document.getElementById("subsContainer"),
+        catalogContainer: document.getElementById("catalogContainer"),
+        cabinetKicker: document.getElementById("cabinetKicker"),
+        channelsCountPill: document.getElementById("channelsCountPill"),
+        cabinetContainer: document.getElementById("cabinetContainer"),
+        cabinetProDot: document.getElementById("cabinetProDot"),
+        btnRefreshSubs: document.getElementById("btnRefreshSubs"),
+        btnRefreshCabinet: document.getElementById("btnRefreshCabinet"),
+        sheetBackdrop: document.getElementById("sheetBackdrop"),
+        sheetDialog: document.getElementById("sheetDialog"),
+        sheetKicker: document.getElementById("sheetKicker"),
+        sheetTitle: document.getElementById("sheetTitle"),
+        sheetHeaderActions: document.getElementById("sheetHeaderActions"),
+        sheetBody: document.getElementById("sheetBody"),
+        toast: document.getElementById("toast"),
+      };
+
+      function showToast(message, subtle = false) {
+        clearTimeout(toastTimerId);
+        el.toast.textContent = message;
+        el.toast.classList.toggle("toast--subtle", subtle);
+        el.toast.classList.add("is-visible");
+        toastTimerId = setTimeout(() => {
+          el.toast.classList.remove("is-visible");
+        }, 2800);
+      }
+
+      function renderHeaderUser() {
+        const tgUser = tg?.initDataUnsafe?.user || null;
+        const apiUser = state.user || null;
+
+        const displayName =
+          tgUser?.first_name ||
+          apiUser?.full_name ||
+          (tgUser?.username ? `@${tgUser.username}` : "") ||
+          (apiUser?.username ? `@${apiUser.username}` : "") ||
+          "Гость";
+
+        el.userName.textContent = displayName;
+
+        const photoUrl = tgUser?.photo_url;
+        if (photoUrl && /^https?:\/\//i.test(photoUrl)) {
+          el.userAvatar.innerHTML = `<img src="${escapeHtml(photoUrl)}" alt="" loading="lazy" />`;
+        } else {
+          const initial = displayName.replace(/^@/, "").trim().charAt(0).toUpperCase() || "U";
+          el.userAvatar.textContent = initial;
+        }
+
+        if (state.hasPlatformAccess) {
+          el.roleBadge.textContent = "PRO";
+          el.roleBadge.classList.add("role-badge--pro");
+          el.cabinetProDot.classList.add("is-visible");
+        } else {
+          el.roleBadge.textContent = "SUBSCRIBER";
+          el.roleBadge.classList.remove("role-badge--pro");
+          el.cabinetProDot.classList.remove("is-visible");
+        }
+      }
+
+      /* ------------------------------------------------------------------
+         5. Skeletons
+         ------------------------------------------------------------------ */
+
+      function renderSubscriptionsSkeleton() {
+        return `
+          <div class="skeleton-stack" aria-busy="true" aria-label="Загрузка подписок">
+            ${[1, 2].map(() => `
+              <div class="skeleton-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <div class="skel skel-line" style="width:92px;"></div>
+                  <div class="skel skel-line" style="width:74px;"></div>
+                </div>
+                <div class="skel skel-title"></div>
+                <div class="skel skel-box"></div>
+                <div style="display:flex;gap:10px;">
+                  <div class="skel skel-btn" style="flex:1.25;"></div>
+                  <div class="skel skel-btn" style="flex:0.85;"></div>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        `;
+      }
+
+      function renderCabinetSkeleton() {
+        return `
+          <div class="skeleton-stack" aria-busy="true" aria-label="Загрузка кабинета">
+            <div class="kpi-grid">
+              <div class="skeleton-card" style="padding:12px;"><div class="skel skel-line" style="width:65%;"></div><div class="skel skel-title" style="width:45%;"></div></div>
+              <div class="skeleton-card" style="padding:12px;"><div class="skel skel-line" style="width:75%;"></div><div class="skel skel-title" style="width:55%;"></div></div>
+              <div class="skeleton-card" style="padding:12px;"><div class="skel skel-line" style="width:70%;"></div><div class="skel skel-title" style="width:75%;"></div></div>
+            </div>
+            <div class="skeleton-card">
+              <div class="skel skel-line" style="width:110px;"></div>
+              <div class="skel skel-title"></div>
+              <div class="skel skel-line" style="width:86%;"></div>
+              <div style="display:flex;gap:10px;">
+                <div class="skel skel-btn" style="flex:1;"></div>
+                <div class="skel skel-btn" style="flex:1;"></div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      function renderListSkeleton(rows = 3) {
+        return `
+          <div class="skeleton-stack" aria-busy="true">
+            ${Array.from({ length: rows }).map(() => `
+              <div class="skeleton-card" style="padding:13px 14px;gap:8px;">
+                <div class="skel skel-line" style="width:54%;"></div>
+                <div class="skel skel-line" style="width:78%;height:12px;"></div>
+              </div>
+            `).join("")}
+          </div>
+        `;
+      }
+
+      /* ------------------------------------------------------------------
+         6. Tab 1: Subscriptions Rendering
+         ------------------------------------------------------------------ */
+
+      function renderSubscriptionsView() {
+        if (state.loading) {
+          el.subsCountPill.hidden = true;
+          el.subsFilterWrap.hidden = true;
+          el.catalogContainer.hidden = true;
+          el.subsContainer.innerHTML = renderSubscriptionsSkeleton();
+          return;
+        }
+
+        if (state.error) {
+          el.subsCountPill.hidden = true;
+          el.subsFilterWrap.hidden = true;
+          el.catalogContainer.hidden = true;
+          el.subsContainer.innerHTML = `
+            <div class="empty-state">
+              <div class="empty-emblem" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="9" />
+                  <line x1="12" y1="8" x2="12" y2="12.5" />
+                  <circle cx="12" cy="16" r="0.8" fill="currentColor" />
+                </svg>
+              </div>
+              <h2 class="empty-title">Не удалось загрузить данные</h2>
+              <p class="empty-desc">${escapeHtml(state.error)}</p>
+              <button type="button" class="btn btn--primary btn--compact" data-action="retry-bootstrap">Повторить</button>
+            </div>
+          `;
+          return;
+        }
+
+        const allSubs = state.subscriptions;
+        const activeCount = allSubs.filter(isSubscriptionActive).length;
+        const expiredCount = allSubs.length - activeCount;
+
+        if (allSubs.length > 0) {
+          el.subsCountPill.hidden = false;
+          el.subsCountPill.textContent = String(activeCount);
+        } else {
+          el.subsCountPill.hidden = true;
+        }
+
+        el.subsFilterWrap.hidden = !(activeCount > 0 && expiredCount > 0);
+        document.querySelectorAll("[data-subs-filter]").forEach((btn) => {
+          const isCur = btn.dataset.subsFilter === state.subsFilter;
+          btn.classList.toggle("is-active", isCur);
+          btn.setAttribute("aria-selected", String(isCur));
+        });
+
+        const filtered = allSubs.filter((sub) => {
+          if (state.subsFilter === "active") return isSubscriptionActive(sub);
+          if (state.subsFilter === "expired") return !isSubscriptionActive(sub);
+          return true;
+        });
+
+        if (allSubs.length === 0) {
+          el.subsContainer.innerHTML = `
+            <div class="empty-state">
+              <div class="empty-emblem" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" />
+                </svg>
+              </div>
+              <h2 class="empty-title">Подписок пока нет</h2>
+              <p class="empty-desc">Перейдите по ссылке-приглашению автора канала — все ваши активные доступы и ссылки для входа появятся здесь.</p>
+            </div>
+          `;
+        } else if (filtered.length === 0) {
+          el.subsContainer.innerHTML = `
+            <div class="empty-state">
+              <h2 class="empty-title">В этом фильтре пусто</h2>
+              <p class="empty-desc">Переключите фильтр, чтобы увидеть остальные подписки.</p>
+            </div>
+          `;
+        } else {
+          el.subsContainer.innerHTML = `<div class="list-stack">${filtered.map(renderSubscriptionCard).join("")}</div>`;
+        }
+
+        // Optional Public Catalog
+        if (state.publicChannels.length > 0) {
+          el.catalogContainer.hidden = false;
+          el.catalogContainer.innerHTML = `
+            <div class="section-divider-head">
+              <span class="section-divider-title">Каталог каналов</span>
+              <span class="meta-tag tabular">${state.publicChannels.length}</span>
+            </div>
+            <div class="list-stack" style="margin-top:10px;">
+              ${state.publicChannels.map((ch) => {
+                const minRub = ch.min_price_rub ? `от ${formatRub(ch.min_price_rub)}` : "Тарифы";
+                return `
+                  <button type="button" class="catalog-item" data-action="open-channel-pay" data-channel-id="${ch.id}">
+                    <div class="item-row-info">
+                      <div class="item-row-title">${escapeHtml(ch.title)}</div>
+                      <div class="item-row-sub">
+                        ${ch.description ? `<span>${escapeHtml(ch.description.slice(0, 72))}</span>` : `<span>Закрытый канал</span>`}
+                      </div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                      <span class="meta-tag tabular">${escapeHtml(minRub)}</span>
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#8E8E93" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="9 18 15 12 9 6" />
+                      </svg>
+                    </div>
+                  </button>
+                `;
+              }).join("")}
+            </div>
+          `;
+        } else {
+          el.catalogContainer.hidden = true;
+          el.catalogContainer.innerHTML = "";
+        }
+      }
+
+      function renderSubscriptionCard(sub) {
+        const active = isSubscriptionActive(sub);
+        const remaining = formatRemaining(sub.expires_at);
+        const isLifetime = !sub.expires_at;
+        const canRenew = sub.channel_is_active !== false;
+
+        const statusHtml = active
+          ? `<span class="status-pill"><span class="status-dot"></span>Активна</span>`
+          : `<span class="status-pill status-pill--muted"><span class="status-dot status-dot--off"></span>Истекла</span>`;
+
+        const timeLabel = active
+          ? (isLifetime ? "Срок действия" : "Осталось")
+          : "Завершена";
+
+        const timeValueHtml = active
+          ? (isLifetime
+              ? `<div class="time-box-value">Навсегда</div>`
+              : `<div class="time-box-value tabular" data-countdown="${escapeHtml(sub.expires_at)}">${escapeHtml(remaining.text)}</div>`)
+          : `<div class="time-box-value time-box-value--muted tabular">${escapeHtml(formatDateTime(sub.expires_at))}</div>`;
+
+        const rightDateHtml = (active && !isLifetime)
+          ? `<div class="time-box-date tabular">до ${escapeHtml(formatDateTime(sub.expires_at))}</div>`
+          : "";
+
+        let actionsHtml = "";
+        if (active) {
+          actionsHtml = `
+            <div class="btn-row">
+              <button type="button" class="btn btn--primary btn--grow" data-action="enter-channel" data-sub-id="${sub.id}" data-channel-id="${sub.channel_id}">
+                <span>Войти в канал</span>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="7" y1="17" x2="17" y2="7" />
+                  <polyline points="7 7 17 7 17 17" />
+                </svg>
+              </button>
+              ${canRenew ? `
+                <button type="button" class="btn btn--secondary" data-action="open-channel-pay" data-channel-id="${sub.channel_id}">
+                  Продлить
+                </button>
+              ` : ""}
+            </div>
+          `;
+        } else if (canRenew) {
+          actionsHtml = `
+            <button type="button" class="btn btn--primary btn--full" data-action="open-channel-pay" data-channel-id="${sub.channel_id}">
+              Продлить доступ
+            </button>
+          `;
+        } else {
+          actionsHtml = `
+            <button type="button" class="btn btn--ghost btn--full" disabled>
+              Приём оплат приостановлен
+            </button>
+          `;
+        }
+
+        return `
+          <article class="card">
+            <div class="card-top">
+              ${statusHtml}
+              <span class="meta-tag">${escapeHtml(sub.tariff_name || "Тариф")}</span>
+            </div>
+            <h2 class="card-title">${escapeHtml(sub.channel_title || `Канал #${sub.channel_id}`)}</h2>
+            <div class="time-box">
+              <div>
+                <div class="time-box-label">${timeLabel}</div>
+                ${timeValueHtml}
+              </div>
+              ${rightDateHtml}
+            </div>
+            ${actionsHtml}
+          </article>
+        `;
+      }
+
+      /* ------------------------------------------------------------------
+         7. Tab 2: Owner Cabinet (Paywall vs Active Dashboard)
+         ------------------------------------------------------------------ */
+
+      function renderCabinetView() {
+        if (state.loading) {
+          el.channelsCountPill.hidden = true;
+          el.cabinetKicker.textContent = "Платформа";
+          el.cabinetContainer.innerHTML = renderCabinetSkeleton();
+          return;
+        }
+
+        if (state.error) {
+          el.channelsCountPill.hidden = true;
+          el.cabinetContainer.innerHTML = `
+            <div class="empty-state">
+              <h2 class="empty-title">Ошибка соединения</h2>
+              <p class="empty-desc">${escapeHtml(state.error)}</p>
+              <button type="button" class="btn btn--primary btn--compact" data-action="retry-bootstrap">Повторить</button>
+            </div>
+          `;
+          return;
+        }
+
+        if (!state.hasPlatformAccess) {
+          el.channelsCountPill.hidden = true;
+          el.cabinetKicker.textContent = "CLOSEPAY PRO";
+          renderCabinetPaywall();
+          return;
+        }
+
+        renderCabinetDashboard();
+      }
+
+      function renderCabinetPaywall() {
+        const sbpTariffs = state.platformTariffs.filter((t) => Number(t.price_rub) > 0);
+        if (sbpTariffs.length > 0 && !sbpTariffs.some((t) => t.id === state.selectedPlatformTariffId)) {
+          state.selectedPlatformTariffId = sbpTariffs[0].id;
+        }
+        const selected = sbpTariffs.find((t) => t.id === state.selectedPlatformTariffId) || null;
+
+        const prevExpiryHtml = state.platformSubscription?.expires_at
+          ? `
+            <div class="notice-bar">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <polyline points="12 7 12 12 15 14" />
+              </svg>
+              <span>Предыдущий доступ завершился <strong class="tabular">${escapeHtml(formatShortDate(state.platformSubscription.expires_at))}</strong></span>
+            </div>
+          `
+          : "";
+
+        const tariffsHtml = sbpTariffs.length > 0
+          ? `
+            <div class="tariff-stack" role="radiogroup" aria-label="Тарифы доступа владельца">
+              ${sbpTariffs.map((t) => {
+                const isSelected = selected && selected.id === t.id;
+                const duration = formatDuration(resolveTariffMinutes(t));
+                return `
+                  <button
+                    type="button"
+                    class="tariff-option ${isSelected ? "is-selected" : ""}"
+                    role="radio"
+                    aria-checked="${String(Boolean(isSelected))}"
+                    data-action="select-platform-tariff"
+                    data-tariff-id="${t.id}"
+                  >
+                    <div class="tariff-option-left">
+                      <span class="radio-dot" aria-hidden="true"></span>
+                      <div>
+                        <div class="tariff-option-name">${escapeHtml(t.name)}</div>
+                        <div class="tariff-option-meta">
+                          ${escapeHtml(duration)}${t.description ? ` · ${escapeHtml(t.description)}` : ""}
+                        </div>
+                      </div>
+                    </div>
+                    <div class="tariff-option-price tabular">${escapeHtml(formatRub(t.price_rub))}</div>
+                  </button>
+                `;
+              }).join("")}
+            </div>
+            <button
+              type="button"
+              id="btnPayPlatform"
+              class="btn btn--primary btn--full"
+              data-action="pay-platform"
+              ${selected ? "" : "disabled"}
+            >
+              Оформить по СБП · ${selected ? escapeHtml(formatRub(selected.price_rub)) : ""}
+            </button>
+          `
+          : `
+            <div class="notice-bar">
+              <span>Тарифы платформы с оплатой по СБП временно не настроены. Обратитесь к администратору.</span>
+            </div>
+          `;
+
+        el.cabinetContainer.innerHTML = `
+          <div class="list-stack" style="gap:14px;">
+            <article class="card card--hero">
+              <div>
+                <div class="section-kicker" style="margin-bottom:6px;">Доступ для владельцев каналов</div>
+                <h2 class="card-title" style="font-size:21px;margin-bottom:6px;">Монетизируйте закрытые каналы напрямую через СБП</h2>
+                <p class="card-subtitle">Подключайте каналы, настраивайте гибкие тарифы и автоматизируйте выдачу и отзыв доступа.</p>
+              </div>
+              ${prevExpiryHtml}
+              <ul class="feature-list">
+                <li class="feature-item">
+                  <span class="feature-icon" aria-hidden="true">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg>
+                  </span>
+                  <span>Прямой приём оплат по СБП на ваш счёт ЮKassa без посредников</span>
+                </li>
+                <li class="feature-item">
+                  <span class="feature-icon" aria-hidden="true">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg>
+                  </span>
+                  <span>Одноразовые invite-ссылки, напоминания и авто-кик по окончании срока</span>
+                </li>
+                <li class="feature-item">
+                  <span class="feature-icon" aria-hidden="true">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg>
+                  </span>
+                  <span>Гибкие тарифы в формате <strong class="tabular" style="color:#FFFFFF;">00м 00д 00м</strong> или бессрочно</span>
+                </li>
+                <li class="feature-item">
+                  <span class="feature-icon" aria-hidden="true">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg>
+                  </span>
+                  <span>Живая аналитика и мгновенное аннулирование подписок</span>
+                </li>
+              </ul>
+            </article>
+            ${tariffsHtml}
+          </div>
+        `;
+      }
+
+      function renderCabinetDashboard() {
+        const channels = state.ownerChannels;
+        el.channelsCountPill.hidden = false;
+        el.channelsCountPill.textContent = String(channels.length);
+
+        const expiryText = (state.user?.is_admin || state.user?.is_super_admin || !state.platformSubscription?.expires_at)
+          ? "PRO · Бессрочно"
+          : `PRO · до ${formatShortDate(state.platformSubscription.expires_at)}`;
+        el.cabinetKicker.textContent = expiryText;
+
+        const activeChannelsCount = channels.filter((c) => c.is_active).length;
+        const totalSubs = channels.reduce((acc, c) => acc + Number(c.active_subscribers || 0), 0);
+        const rev30d = channels.reduce((acc, c) => acc + Number(c.revenue_30d_rub || 0), 0);
+
+        const kpiHtml = `
+          <div class="kpi-grid">
+            <div class="kpi-tile">
+              <span class="kpi-label">Каналы</span>
+              <span class="kpi-value tabular">${activeChannelsCount}<span style="color:var(--text-secondary);font-size:14px;">/${channels.length}</span></span>
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">Подписчики</span>
+              <span class="kpi-value tabular">${new Intl.NumberFormat("ru-RU").format(totalSubs)}</span>
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">За 30 дней</span>
+              <span class="kpi-value tabular">${escapeHtml(formatRub(rev30d))}</span>
+            </div>
+          </div>
+        `;
+
+        if (channels.length === 0) {
+          el.cabinetContainer.innerHTML = `
+            <div class="list-stack" style="gap:14px;">
+              ${kpiHtml}
+              <div class="empty-state">
+                <div class="empty-emblem" aria-hidden="true">
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="12" y1="5" x2="12" y2="19" />
+                    <line x1="5" y1="12" x2="19" y2="12" />
+                  </svg>
+                </div>
+                <h2 class="empty-title">Каналы ещё не подключены</h2>
+                <p class="empty-desc">Добавьте бота администратором в закрытый канал (с правами приглашения и удаления) или нажмите «Подключить канал» в чате бота.</p>
+                ${state.botUsername ? `
+                  <button type="button" class="btn btn--primary btn--compact" data-action="open-bot-chat">
+                    Открыть бота
+                  </button>
+                ` : ""}
+              </div>
+            </div>
+          `;
+          return;
+        }
+
+        const cardsHtml = channels.map((ch) => {
+          const tariffs = Array.isArray(ch.tariffs) ? ch.tariffs : [];
+          const activeTariffs = tariffs.filter((t) => t.is_active);
+          const statusHtml = ch.is_active
+            ? `<span class="status-pill"><span class="status-dot"></span>Активен</span>`
+            : `<span class="status-pill status-pill--muted"><span class="status-dot status-dot--off"></span>Пауза</span>`;
+          const sbpTag = ch.has_yookassa ? "СБП активен" : "СБП не настроен";
+          const previewTariffs = tariffs.slice(0, 3).map((t) => {
+            const p = Number(t.price_rub) > 0 ? formatRub(t.price_rub) : "—";
+            return `<span class="mini-chip">${t.is_active ? "●" : "○"} <strong>${escapeHtml(t.name)}</strong> <span class="tabular">${escapeHtml(p)}</span></span>`;
+          }).join("");
+
+          return `
+            <article class="card">
+              <div class="card-top">
+                ${statusHtml}
+                <span class="meta-tag">${escapeHtml(sbpTag)}</span>
+              </div>
+              <h2 class="card-title">${escapeHtml(ch.title)}</h2>
+              <div class="channel-metrics tabular">
+                <span class="channel-metric-item">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+                    <circle cx="9" cy="7" r="4" />
+                    <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+                    <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                  </svg>
+                  <strong>${Number(ch.active_subscribers || 0)}</strong> активных
+                </span>
+                <span class="channel-metric-item">
+                  Тарифов: <strong>${activeTariffs.length}/${tariffs.length}</strong>
+                </span>
+                <span class="channel-metric-item">
+                  30д: <strong>${escapeHtml(formatRub(ch.revenue_30d_rub || 0))}</strong>
+                </span>
+              </div>
+              ${previewTariffs ? `<div class="chip-list">${previewTariffs}</div>` : `<div class="card-subtitle">Тарифы ещё не созданы</div>`}
+              <div class="btn-row">
+                <button type="button" class="btn btn--secondary" data-action="copy-channel-link" data-channel-id="${ch.id}">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2" />
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  </svg>
+                  <span>Ссылка</span>
+                </button>
+                <button type="button" class="btn btn--primary btn--grow" data-action="open-owner-channel" data-channel-id="${ch.id}">
+                  Управлять
+                </button>
+              </div>
+            </article>
+          `;
+        }).join("");
+
+        el.cabinetContainer.innerHTML = `
+          <div class="list-stack" style="gap:14px;">
+            ${kpiHtml}
+            <div class="list-stack">${cardsHtml}</div>
+          </div>
+        `;
+      }
+
+      /* ------------------------------------------------------------------
+         8. Bottom Sheet Infrastructure & Telegram BackButton
+         ------------------------------------------------------------------ */
+
+      function stopPaymentPolling() {
+        if (pollTimerId !== null) {
+          clearInterval(pollTimerId);
+          pollTimerId = null;
+        }
+      }
+
+      function syncBackButton() {
+        if (!tg?.BackButton) return;
+        try {
+          if (state.sheet.open) {
+            tg.BackButton.show();
+          } else {
+            tg.BackButton.hide();
+          }
+        } catch (_) {}
+      }
+
+      function openSheet({ type, kicker, title, headerActionsHtml = "", bodyHtml = "", data = null }) {
+        stopPaymentPolling();
+        state.sheet = { open: true, type, data };
+        el.sheetKicker.textContent = kicker;
+        el.sheetTitle.textContent = title;
+        el.sheetHeaderActions.innerHTML = `${headerActionsHtml}
+          <button type="button" class="icon-btn" style="width:38px;height:38px;" data-action="close-sheet" aria-label="Закрыть">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>`;
+        el.sheetBody.innerHTML = bodyHtml;
+        el.sheetBackdrop.hidden = false;
+        requestAnimationFrame(() => {
+          el.sheetBackdrop.classList.add("is-open");
+        });
+        document.body.style.overflow = "hidden";
+        syncBackButton();
+      }
+
+      function closeSheet() {
+        if (!state.sheet.open) return;
+        stopPaymentPolling();
+        state.sheet = { open: false, type: null, data: null };
+        el.sheetBackdrop.classList.remove("is-open");
+        document.body.style.overflow = "";
+        syncBackButton();
+        setTimeout(() => {
+          if (!state.sheet.open) {
+            el.sheetBackdrop.hidden = true;
+            el.sheetBody.innerHTML = "";
+          }
+        }, 230);
+      }
+
+      /* ------------------------------------------------------------------
+         9. Sheet A: Channel Payment (Deep-Link ch_<id> & Renewal)
+         ------------------------------------------------------------------ */
+
+      async function openChannelPaySheet(channelId) {
+        haptic.impact("light");
+        openSheet({
+          type: "channel_pay",
+          kicker: "Оформление подписки",
+          title: "Загрузка канала...",
+          bodyHtml: renderListSkeleton(3),
+          data: { channelId, channel: null, selectedTariffId: null },
+        });
+
+        try {
+          const channel = await apiRequest(`/api/webapp/channels/${channelId}`);
+          if (!state.sheet.open || state.sheet.type !== "channel_pay") return;
+
+          const tariffs = (Array.isArray(channel.tariffs) ? channel.tariffs : []).filter(
+            (t) => t.is_active !== false && Number(t.price_rub) > 0
+          );
+          const selectedTariffId = tariffs.length ? tariffs[0].id : null;
+          state.sheet.data = { channelId, channel, tariffs, selectedTariffId };
+          el.sheetTitle.textContent = channel.title || `Канал #${channelId}`;
+          renderChannelPaySheetBody();
+        } catch (err) {
+          if (!state.sheet.open || state.sheet.type !== "channel_pay") return;
+          el.sheetTitle.textContent = "Канал недоступен";
+          el.sheetBody.innerHTML = `
+            <div class="empty-state">
+              <h3 class="empty-title">Не удалось открыть канал</h3>
+              <p class="empty-desc">${escapeHtml(err.message || "Канал не найден или временно приостановлен.")}</p>
+              <button type="button" class="btn btn--secondary btn--compact" data-action="close-sheet">Закрыть</button>
+            </div>
+          `;
+        }
+      }
+
+      function renderChannelPaySheetBody() {
+        const d = state.sheet.data;
+        if (!d || !d.channel) return;
+        const { channel, tariffs, selectedTariffId } = d;
+        const selected = tariffs.find((t) => t.id === selectedTariffId) || null;
+        const activeSub = channel.active_subscription || null;
+        const sbpEnabled = channel.sbp_enabled !== false && channel.has_yookassa !== false;
+
+        let activeNotice = "";
+        if (activeSub) {
+          const expStr = activeSub.expires_at
+            ? `до ${formatDateTime(activeSub.expires_at)} — новый срок прибавится к текущему.`
+            : "у вас уже действует бессрочный доступ.";
+          activeNotice = `
+            <div class="notice-bar">
+              <span class="status-dot"></span>
+              <span>Подписка активна: ${escapeHtml(expStr)}</span>
+            </div>
+          `;
+        }
+
+        let contentHtml = "";
+        if (!channel.is_active) {
+          contentHtml = `
+            <div class="notice-bar">
+              <span>Приём новых оплат в этом канале временно приостановлен владельцем.</span>
+            </div>
+          `;
+        } else if (!sbpEnabled) {
+          contentHtml = `
+            <div class="notice-bar">
+              <span>Оплата по СБП для этого канала ещё не настроена владельцем.</span>
+            </div>
+          `;
+        } else if (tariffs.length === 0) {
+          contentHtml = `
+            <div class="notice-bar">
+              <span>Нет активных тарифов для оплаты по СБП.</span>
+            </div>
+          `;
+        } else {
+          contentHtml = `
+            <div class="tariff-stack" role="radiogroup" aria-label="Выбор тарифа канала">
+              ${tariffs.map((t) => {
+                const isSelected = selected && selected.id === t.id;
+                const dur = formatDuration(resolveTariffMinutes(t));
+                return `
+                  <button
+                    type="button"
+                    class="tariff-option ${isSelected ? "is-selected" : ""}"
+                    role="radio"
+                    aria-checked="${String(Boolean(isSelected))}"
+                    data-action="select-channel-tariff"
+                    data-tariff-id="${t.id}"
+                  >
+                    <div class="tariff-option-left">
+                      <span class="radio-dot" aria-hidden="true"></span>
+                      <div>
+                        <div class="tariff-option-name">${escapeHtml(t.name)}</div>
+                        <div class="tariff-option-meta">Срок доступа: ${escapeHtml(dur)}</div>
+                      </div>
+                    </div>
+                    <div class="tariff-option-price tabular">${escapeHtml(formatRub(t.price_rub))}</div>
+                  </button>
+                `;
+              }).join("")}
+            </div>
+            <button
+              type="button"
+              id="btnPayChannelSbp"
+              class="btn btn--primary btn--full"
+              data-action="pay-channel-sbp"
+              ${selected ? "" : "disabled"}
+            >
+              Оплатить по СБП · ${selected ? escapeHtml(formatRub(selected.price_rub)) : ""}
+            </button>
+          `;
+        }
+
+        el.sheetBody.innerHTML = `
+          ${channel.description ? `<p class="card-subtitle" style="font-size:14px;">${escapeHtml(channel.description)}</p>` : ""}
+          ${activeNotice}
+          ${contentHtml}
+        `;
+      }
+
+      /* ------------------------------------------------------------------
+         10. Sheet B: SBP Pending Screen + 3s Auto-Poll
+         ------------------------------------------------------------------ */
+
+      function openSbpPendingSheet({ paymentId, paymentUrl, amountRub, title, subtitle, scope, retryFn }) {
+        openSheet({
+          type: "payment_pending",
+          kicker: "Оплата по СБП",
+          title: title || "Ожидание оплаты",
+          data: {
+            paymentId,
+            paymentUrl,
+            amountRub,
+            subtitle,
+            scope, // 'channel' | 'platform'
+            status: "pending",
+            inviteLink: null,
+            expiresAt: null,
+            checking: false,
+            lastCheckedAt: null,
+            retryFn: retryFn || null,
+          },
+        });
+        renderSbpSheetBody();
+        startPaymentPolling();
+      }
+
+      function renderSbpSheetBody() {
+        const d = state.sheet.data;
+        if (!d) return;
+
+        if (d.status === "paid") {
+          const isPlatform = d.scope === "platform";
+          const expiryLabel = d.expiresAt ? `Активно до ${formatDateTime(d.expiresAt)}` : "Бессрочный доступ";
+          el.sheetTitle.textContent = "Оплата подтверждена";
+          el.sheetBody.innerHTML = `
+            <div class="payment-stage">
+              <div class="pulse-ring pulse-ring--done" aria-hidden="true">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="20 6 9 17 4 12" />
+                </svg>
+              </div>
+              <div class="payment-amount tabular">${escapeHtml(formatRub(d.amountRub))}</div>
+              <div class="payment-meta">
+                ${isPlatform
+                  ? `Доступ владельца активирован. ${escapeHtml(expiryLabel)}.`
+                  : `Подписка оформлена. ${escapeHtml(expiryLabel)}.`}
+              </div>
+            </div>
+            ${!isPlatform && d.inviteLink ? `
+              <button type="button" class="btn btn--primary btn--full" data-action="open-paid-invite">
+                <span>Войти в канал</span>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="7" y1="17" x2="17" y2="7" />
+                  <polyline points="7 7 17 7 17 17" />
+                </svg>
+              </button>
+            ` : ""}
+            <button type="button" class="btn ${(!isPlatform && d.inviteLink) ? "btn--secondary" : "btn--primary"} btn--full" data-action="finish-paid-sheet">
+              ${isPlatform ? "Перейти в кабинет" : "Готово"}
+            </button>
+          `;
+          return;
+        }
+
+        if (d.status === "canceled" || d.status === "failed") {
+          el.sheetTitle.textContent = "Платёж не завершён";
+          el.sheetBody.innerHTML = `
+            <div class="payment-stage">
+              <div class="pulse-ring" aria-hidden="true">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                  <line x1="18" y1="6" x2="6" y2="18" />
+                  <line x1="6" y1="6" x2="18" y2="18" />
+                </svg>
+              </div>
+              <div class="payment-amount tabular">${escapeHtml(formatRub(d.amountRub))}</div>
+              <div class="payment-meta">Оплата была отменена или истекло время ожидания. Вы можете создать новый платёж.</div>
+            </div>
+            <button type="button" class="btn btn--primary btn--full" data-action="retry-payment">
+              Попробовать снова
+            </button>
+          `;
+          return;
+        }
+
+        el.sheetBody.innerHTML = `
+          <div class="payment-stage">
+            <div class="pulse-ring pulse-ring--waiting" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="5" width="20" height="14" rx="3" />
+                <line x1="2" y1="10" x2="22" y2="10" />
+              </svg>
+            </div>
+            <div class="payment-amount tabular">${escapeHtml(formatRub(d.amountRub))}</div>
+            <div class="payment-meta">${escapeHtml(d.subtitle || "Завершите перевод по СБП — статус обновится автоматически.")}</div>
+            <div class="poll-pill" aria-live="polite">
+              <span class="poll-dot" aria-hidden="true"></span>
+              <span id="pollStatusText">${d.checking ? "Проверяем платёж..." : "Автопроверка каждые 3 сек"}</span>
+            </div>
+          </div>
+          <button type="button" class="btn btn--primary btn--full" data-action="open-sbp-link">
+            <span>Открыть СБП</span>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="7" y1="17" x2="17" y2="7" />
+              <polyline points="7 7 17 7 17 17" />
+            </svg>
+          </button>
+          <button type="button" id="btnCheckSbp" class="btn btn--secondary btn--full" data-action="check-sbp-now" ${d.checking ? "disabled" : ""}>
+            ${d.checking ? "Проверяем..." : "Проверить оплату"}
+          </button>
+        `;
+      }
+
+      async function checkPaymentStatus(manual = false) {
+        const d = state.sheet.data;
+        if (!state.sheet.open || state.sheet.type !== "payment_pending" || !d || d.status !== "pending") {
+          stopPaymentPolling();
+          return;
+        }
+        if (d.checking) return;
+        d.checking = true;
+        if (manual) renderSbpSheetBody();
+
+        try {
+          const res = await apiRequest(`/api/webapp/payments/${d.paymentId}/status`);
+          if (!state.sheet.open || state.sheet.type !== "payment_pending") return;
+
+          const nextStatus = String(res.status || "pending").toLowerCase();
+          if (nextStatus === "paid" || nextStatus === "succeeded") {
+            stopPaymentPolling();
+            d.status = "paid";
+            d.inviteLink = res.invite_link || res.invite_url || null;
+            d.expiresAt = res.expires_at || null;
+            d.checking = false;
+            haptic.notify("success");
+            renderSbpSheetBody();
+            loadBootstrap({ silent: true });
+            return;
+          }
+
+          if (nextStatus === "canceled" || nextStatus === "failed") {
+            stopPaymentPolling();
+            d.status = nextStatus;
+            d.checking = false;
+            haptic.notify("error");
+            renderSbpSheetBody();
+            return;
+          }
+
+          d.checking = false;
+          if (manual) {
+            renderSbpSheetBody();
+            showToast("Оплата ещё не поступила", true);
+          }
+        } catch (err) {
+          d.checking = false;
+          if (manual) {
+            renderSbpSheetBody();
+            showToast(err.message || "Не удалось проверить статус", true);
+          }
+        }
+      }
+
+      function startPaymentPolling() {
+        stopPaymentPolling();
+        pollTimerId = setInterval(() => {
+          checkPaymentStatus(false);
+        }, 3000);
+      }
+
+      /* ------------------------------------------------------------------
+         11. Sheet C: Owner Channel Management (Tariffs, Create, Subscribers, Stats)
+         ------------------------------------------------------------------ */
+
+      function getChannelDeeplink(channel) {
+        if (channel.deeplink) return channel.deeplink;
+        if (channel.webapp_deeplink) return channel.webapp_deeplink;
+        if (state.botUsername) return `https://t.me/${state.botUsername}?start=ch_${channel.id}`;
+        return `ch_${channel.id}`;
+      }
+
+      async function openOwnerChannelSheet(channelId) {
+        const channel = state.ownerChannels.find((c) => c.id === channelId);
+        if (!channel) return;
+        haptic.impact("light");
+
+        const headerCopyBtn = `
+          <button type="button" class="icon-btn" style="width:38px;height:38px;" data-action="copy-channel-link" data-channel-id="${channel.id}" aria-label="Копировать ссылку канала">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+          </button>
+        `;
+
+        openSheet({
+          type: "owner_channel",
+          kicker: channel.is_active ? "Управление каналом · Активен" : "Управление каналом · Пауза",
+          title: channel.title,
+          headerActionsHtml: headerCopyBtn,
+          data: {
+            channelId: channel.id,
+            subTab: "tariffs", // 'tariffs' | 'subscribers'
+            showCreateForm: false,
+            submittingTariff: false,
+            subscribersLoaded: false,
+            subscribersLoading: false,
+            subscribers: [],
+            subscribersError: null,
+            stats: null,
+            formDraft: { name: "", priceRub: "", duration: "1 0 0" },
+          },
+        });
+
+        renderOwnerChannelSheetBody();
+        // Load fresh channel stats silently
+        apiRequest(`/api/webapp/owner/channels/${channel.id}/stats`)
+          .then((stats) => {
+            if (state.sheet.open && state.sheet.type === "owner_channel" && state.sheet.data.channelId === channel.id) {
+              state.sheet.data.stats = stats;
+              renderOwnerChannelSheetBody();
+            }
+          })
+          .catch(() => {});
+      }
+
+      async function loadOwnerChannelSubscribers(channelId) {
+        const d = state.sheet.data;
+        if (!d || d.channelId !== channelId || d.subscribersLoading) return;
+        d.subscribersLoading = true;
+        d.subscribersError = null;
+        renderOwnerChannelSheetBody();
+
+        try {
+          const res = await apiRequest(`/api/webapp/owner/channels/${channelId}/subscribers`);
+          if (!state.sheet.open || state.sheet.type !== "owner_channel" || state.sheet.data.channelId !== channelId) return;
+          d.subscribers = Array.isArray(res) ? res : (Array.isArray(res?.items) ? res.items : (res?.subscribers || []));
+          d.subscribersLoaded = true;
+          d.subscribersLoading = false;
+          renderOwnerChannelSheetBody();
+        } catch (err) {
+          if (!state.sheet.open || state.sheet.type !== "owner_channel") return;
+          d.subscribersLoading = false;
+          d.subscribersError = err.message || "Не удалось загрузить подписчиков";
+          renderOwnerChannelSheetBody();
+        }
+      }
+
+      function renderOwnerChannelSheetBody() {
+        const d = state.sheet.data;
+        if (!d) return;
+        const channel = state.ownerChannels.find((c) => c.id === d.channelId);
+        if (!channel) return;
+
+        const tariffs = Array.isArray(channel.tariffs) ? channel.tariffs : [];
+        const activeSubs = d.stats?.active_subscribers ?? channel.active_subscribers ?? 0;
+        const rev30d = d.stats?.revenue_30d_rub ?? channel.revenue_30d_rub ?? 0;
+        const revTotal = d.stats?.total_revenue_rub ?? channel.total_revenue_rub ?? 0;
+        const lifetimeSubs = d.stats?.lifetime_subscribers ?? 0;
+
+        const statsHtml = `
+          <div class="kpi-grid kpi-grid--2">
+            <div class="kpi-tile">
+              <span class="kpi-label">Активных подписчиков</span>
+              <span class="kpi-value tabular">${new Intl.NumberFormat("ru-RU").format(activeSubs)}</span>
+              ${d.stats ? `<span class="kpi-sub tabular">Бессрочных: ${lifetimeSubs}</span>` : ""}
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">Выручка 30д / Всего</span>
+              <span class="kpi-value tabular" style="font-size:16px;">${escapeHtml(formatRub(rev30d))}</span>
+              <span class="kpi-sub tabular">Всего: ${escapeHtml(formatRub(revTotal))}</span>
+            </div>
+          </div>
+        `;
+
+        const tabsHtml = `
+          <div class="segmented" role="tablist" aria-label="Разделы канала">
+            <button type="button" class="segmented-btn ${d.subTab === "tariffs" ? "is-active" : ""}" data-action="owner-subtab" data-subtab="tariffs" role="tab" aria-selected="${String(d.subTab === "tariffs")}">
+              Тарифы (${tariffs.length})
+            </button>
+            <button type="button" class="segmented-btn ${d.subTab === "subscribers" ? "is-active" : ""}" data-action="owner-subtab" data-subtab="subscribers" role="tab" aria-selected="${String(d.subTab === "subscribers")}">
+              Подписчики (${activeSubs})
+            </button>
+          </div>
+        `;
+
+        let subContentHtml = "";
+        if (d.subTab === "tariffs") {
+          const parsedPreview = parseDurationInput(d.formDraft.duration);
+          const previewText = parsedPreview === null
+            ? "Некорректный формат. Пример: 1 10 10 или 0"
+            : `Срок: <strong>${escapeHtml(formatDuration(parsedPreview))}</strong>`;
+
+          const createFormHtml = d.showCreateForm
+            ? `
+              <form id="createTariffForm" class="form-card" novalidate>
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <span style="font-size:14px;font-weight:600;">Новый тариф</span>
+                  <button type="button" class="preset-chip" data-action="toggle-create-tariff">Скрыть</button>
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="tariffNameInput">Название</label>
+                  <input id="tariffNameInput" class="input" type="text" maxlength="64" placeholder="Например: 1 месяц" value="${escapeHtml(d.formDraft.name)}" autocomplete="off" required />
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="tariffPriceInput">
+                    <span>Цена по СБП (₽)</span>
+                    <span class="tabular" style="font-weight:500;">1 – 1 000 000 ₽</span>
+                  </label>
+                  <input id="tariffPriceInput" class="input tabular" type="number" inputmode="numeric" min="1" max="1000000" placeholder="990" value="${escapeHtml(d.formDraft.priceRub)}" required />
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="tariffDurationInput">
+                    <span>Срок (00м 00д 00м или 0)</span>
+                  </label>
+                  <div class="preset-row">
+                    ${[
+                      { label: "7 дн.", val: "0 7 0" },
+                      { label: "30 дн.", val: "1 0 0" },
+                      { label: "90 дн.", val: "3 0 0" },
+                      { label: "Навсегда", val: "0" },
+                    ].map((p) => `
+                      <button type="button" class="preset-chip ${d.formDraft.duration.trim() === p.val ? "is-active" : ""}" data-action="duration-preset" data-val="${p.val}">
+                        ${p.label}
+                      </button>
+                    `).join("")}
+                  </div>
+                  <input id="tariffDurationInput" class="input tabular" type="text" placeholder="1 10 10 или 0" value="${escapeHtml(d.formDraft.duration)}" autocomplete="off" required />
+                  <div id="durationPreview" class="field-hint">${previewText}</div>
+                </div>
+
+                <button type="submit" class="btn btn--primary btn--full" ${d.submittingTariff ? "disabled" : ""}>
+                  ${d.submittingTariff ? "Создаём..." : "Создать тариф"}
+                </button>
+              </form>
+            `
+            : `
+              <button type="button" class="btn btn--primary btn--full" data-action="toggle-create-tariff">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+                  <line x1="12" y1="5" x2="12" y2="19" />
+                  <line x1="5" y1="12" x2="19" y2="12" />
+                </svg>
+                <span>Добавить тариф</span>
+              </button>
+            `;
+
+          const listHtml = tariffs.length === 0
+            ? `
+              <div class="empty-state" style="padding:26px 16px;">
+                <h3 class="empty-title">Тарифы не добавлены</h3>
+                <p class="empty-desc">Создайте первый тариф с ценой в рублях для приёма оплат по СБП.</p>
+              </div>
+            `
+            : `
+              <div class="list-stack">
+                ${tariffs.map((t) => {
+                  const dur = formatDuration(resolveTariffMinutes(t));
+                  const priceStr = Number(t.price_rub) > 0 ? formatRub(t.price_rub) : "Цена не задана";
+                  return `
+                    <div class="item-row">
+                      <div class="item-row-info">
+                        <div class="item-row-title">${escapeHtml(t.name)}</div>
+                        <div class="item-row-sub tabular">
+                          <strong style="color:var(--text-primary);">${escapeHtml(priceStr)}</strong>
+                          <span>·</span>
+                          <span>${escapeHtml(dur)}</span>
+                          <span>·</span>
+                          <span>${t.is_active ? "Активен" : "Скрыт"}</span>
+                        </div>
+                      </div>
+                      <div class="switch-wrap" style="gap:8px;">
+                        ${t.can_delete ? `
+                          <button
+                            type="button"
+                            class="icon-btn"
+                            style="width:36px;height:36px;"
+                            aria-label="Удалить тариф ${escapeHtml(t.name)}"
+                            data-action="delete-tariff"
+                            data-channel-id="${channel.id}"
+                            data-tariff-id="${t.id}"
+                            data-tariff-name="${escapeHtml(t.name)}"
+                          >
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                              <polyline points="3 6 5 6 21 6" />
+                              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                              <path d="M10 11v6" />
+                              <path d="M14 11v6" />
+                              <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+                            </svg>
+                          </button>
+                        ` : ""}
+                        <button
+                          type="button"
+                          class="switch"
+                          role="switch"
+                          aria-checked="${String(Boolean(t.is_active))}"
+                          aria-label="Переключить тариф ${escapeHtml(t.name)}"
+                          data-action="toggle-tariff"
+                          data-channel-id="${channel.id}"
+                          data-tariff-id="${t.id}"
+                        ></button>
+                      </div>
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+            `;
+
+          subContentHtml = `${createFormHtml}${listHtml}`;
+        } else {
+          // Subscribers subtab
+          if (d.subscribersLoading) {
+            subContentHtml = renderListSkeleton(3);
+          } else if (d.subscribersError) {
+            subContentHtml = `
+              <div class="empty-state" style="padding:26px 16px;">
+                <h3 class="empty-title">Ошибка загрузки</h3>
+                <p class="empty-desc">${escapeHtml(d.subscribersError)}</p>
+                <button type="button" class="btn btn--secondary btn--compact" data-action="reload-subscribers">Повторить</button>
+              </div>
+            `;
+          } else if (d.subscribers.length === 0) {
+            subContentHtml = `
+              <div class="empty-state" style="padding:26px 16px;">
+                <h3 class="empty-title">Нет активных подписчиков</h3>
+                <p class="empty-desc">Поделитесь ссылкой-приглашением на канал, чтобы принимать первые оплаты.</p>
+                <button type="button" class="btn btn--secondary btn--compact" data-action="copy-channel-link" data-channel-id="${channel.id}">Копировать ссылку</button>
+              </div>
+            `;
+          } else {
+            subContentHtml = `
+              <div class="list-stack">
+                ${d.subscribers.map((sub) => {
+                  const userLabel = sub.username
+                    ? `@${sub.username}`
+                    : (sub.full_name || `ID ${sub.telegram_id || sub.user_id}`);
+                  const secondaryName = (sub.username && sub.full_name) ? sub.full_name : "";
+                  const expText = sub.expires_at ? `до ${formatDateTime(sub.expires_at)}` : "Навсегда";
+                  return `
+                    <div class="item-row">
+                      <div class="item-row-info">
+                        <div class="item-row-title">${escapeHtml(userLabel)}</div>
+                        <div class="item-row-sub tabular">
+                          ${secondaryName ? `<span>${escapeHtml(secondaryName)}</span><span>·</span>` : ""}
+                          <span>${escapeHtml(sub.tariff_name || "Тариф")}</span>
+                          <span>·</span>
+                          <span>${escapeHtml(expText)}</span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        class="btn btn--revoke"
+                        data-action="revoke-subscriber"
+                        data-channel-id="${channel.id}"
+                        data-sub-id="${sub.id}"
+                        data-user-label="${escapeHtml(userLabel)}"
+                      >
+                        Аннулировать
+                      </button>
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+            `;
+          }
+        }
+
+        el.sheetBody.innerHTML = `
+          ${statsHtml}
+          ${tabsHtml}
+          ${subContentHtml}
+        `;
+      }
+
+      /* ------------------------------------------------------------------
+         12. Business Actions & API Mutations
+         ------------------------------------------------------------------ */
+
+      async function handleEnterChannel(subId, channelId, btnEl) {
+        haptic.impact("medium");
+        const sub = state.subscriptions.find((s) => s.id === subId);
+        if (sub && sub.invite_link) {
+          openTelegramUrl(sub.invite_link);
+          return;
+        }
+        if (btnEl) btnEl.disabled = true;
+        try {
+          const res = await apiRequest(`/api/webapp/channels/${channelId}/invite`, { method: "POST" });
+          const link = res?.invite_link || res?.invite_url;
+          if (!link) throw new Error("Ссылка для входа не получена");
+          if (sub) sub.invite_link = link;
+          haptic.notify("success");
+          openTelegramUrl(link);
+        } catch (err) {
+          haptic.notify("error");
+          showToast(err.message || "Не удалось получить ссылку", true);
+        } finally {
+          if (btnEl) btnEl.disabled = false;
+        }
+      }
+
+      async function handlePayChannelSbp() {
+        const d = state.sheet.data;
+        if (!d || !d.channel || !d.selectedTariffId) return;
+        const tariff = d.tariffs.find((t) => t.id === d.selectedTariffId);
+        if (!tariff) return;
+
+        const btn = document.getElementById("btnPayChannelSbp");
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Создаём платёж...";
+        }
+        haptic.impact("medium");
+
+        try {
+          const res = await apiRequest(`/api/webapp/channels/${d.channel.id}/pay-sbp`, {
+            method: "POST",
+            body: { tariff_id: tariff.id },
+          });
+          openSbpPendingSheet({
+            paymentId: res.payment_id,
+            paymentUrl: res.payment_url,
+            amountRub: res.amount_rub ?? tariff.price_rub,
+            title: d.channel.title,
+            subtitle: `Тариф «${tariff.name}» (${formatDuration(resolveTariffMinutes(tariff))})`,
+            scope: "channel",
+            retryFn: () => openChannelPaySheet(d.channel.id),
+          });
+        } catch (err) {
+          haptic.notify("error");
+          showToast(err.message || "Не удалось создать платёж по СБП", true);
+          renderChannelPaySheetBody();
+        }
+      }
+
+      async function handlePayPlatformSbp() {
+        const tariff = state.platformTariffs.find((t) => t.id === state.selectedPlatformTariffId);
+        if (!tariff) return;
+
+        const btn = document.getElementById("btnPayPlatform");
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Создаём платёж...";
+        }
+        haptic.impact("medium");
+
+        try {
+          const res = await apiRequest("/api/webapp/platform/pay-sbp", {
+            method: "POST",
+            body: { tariff_id: tariff.id },
+          });
+          openSbpPendingSheet({
+            paymentId: res.payment_id,
+            paymentUrl: res.payment_url,
+            amountRub: res.amount_rub ?? tariff.price_rub,
+            title: `CLOSEPAY PRO · ${tariff.name}`,
+            subtitle: `Доступ владельца (${formatDuration(resolveTariffMinutes(tariff))})`,
+            scope: "platform",
+            retryFn: () => {
+              closeSheet();
+              switchTab("cabinet");
+            },
+          });
+        } catch (err) {
+          haptic.notify("error");
+          showToast(err.message || "Не удалось создать платёж по СБП", true);
+          renderCabinetView();
+        }
+      }
+
+      async function handleToggleTariff(channelId, tariffId, switchEl) {
+        const channel = state.ownerChannels.find((c) => c.id === channelId);
+        const tariff = channel?.tariffs?.find((t) => t.id === tariffId);
+        if (!tariff) return;
+
+        haptic.selection();
+        if (switchEl) switchEl.disabled = true;
+        const prevState = Boolean(tariff.is_active);
+        tariff.is_active = !prevState;
+        if (switchEl) switchEl.setAttribute("aria-checked", String(tariff.is_active));
+
+        try {
+          const res = await apiRequest(`/api/webapp/owner/channels/${channelId}/tariffs/${tariffId}/toggle`, {
+            method: "POST",
+          });
+          if (typeof res?.is_active === "boolean") {
+            tariff.is_active = res.is_active;
+          }
+          renderOwnerChannelSheetBody();
+          renderCabinetView();
+          showToast(tariff.is_active ? "Тариф включён" : "Тариф скрыт");
+        } catch (err) {
+          tariff.is_active = prevState;
+          haptic.notify("error");
+          renderOwnerChannelSheetBody();
+          showToast(err.message || "Не удалось обновить тариф", true);
+        }
+      }
+
+      async function handleCreateTariffSubmit(event) {
+        event.preventDefault();
+        const d = state.sheet.data;
+        if (!d || d.submittingTariff) return;
+
+        const nameInput = document.getElementById("tariffNameInput");
+        const priceInput = document.getElementById("tariffPriceInput");
+        const durInput = document.getElementById("tariffDurationInput");
+
+        const name = (nameInput?.value || "").trim();
+        const priceRub = Number.parseInt((priceInput?.value || "").trim(), 10);
+        const durationRaw = (durInput?.value || "").trim();
+        const durationMinutes = parseDurationInput(durationRaw);
+
+        d.formDraft = { name, priceRub: priceInput?.value || "", duration: durationRaw };
+
+        if (!name || name.length > 64) {
+          haptic.notify("warning");
+          showToast("Введите название тарифа (1–64 символа)", true);
+          nameInput?.focus();
+          return;
+        }
+        if (!Number.isInteger(priceRub) || priceRub < 1 || priceRub > 1000000) {
+          haptic.notify("warning");
+          showToast("Цена в рублях: целое число от 1 до 1 000 000", true);
+          priceInput?.focus();
+          return;
+        }
+        if (durationMinutes === null) {
+          haptic.notify("warning");
+          showToast("Некорректный срок. Пример: 1 10 10 или 0", true);
+          durInput?.focus();
+          return;
+        }
+
+        d.submittingTariff = true;
+        renderOwnerChannelSheetBody();
+        haptic.impact("medium");
+
+        try {
+          const created = await apiRequest(`/api/webapp/owner/channels/${d.channelId}/tariffs`, {
+            method: "POST",
+            body: {
+              name,
+              price_rub: priceRub,
+              duration_input: durationRaw,
+              duration_minutes: durationMinutes,
+            },
+          });
+          const channel = state.ownerChannels.find((c) => c.id === d.channelId);
+          if (channel) {
+            if (!Array.isArray(channel.tariffs)) channel.tariffs = [];
+            channel.tariffs.push(created?.tariff || created);
+          }
+          d.submittingTariff = false;
+          d.showCreateForm = false;
+          d.formDraft = { name: "", priceRub: "", duration: "1 0 0" };
+          haptic.notify("success");
+          renderOwnerChannelSheetBody();
+          renderCabinetView();
+          showToast("Тариф создан");
+        } catch (err) {
+          d.submittingTariff = false;
+          haptic.notify("error");
+          renderOwnerChannelSheetBody();
+          showToast(err.message || "Не удалось создать тариф", true);
+        }
+      }
+
+      async function handleDeleteTariff(channelId, tariffId, tariffName, btnEl) {
+        haptic.impact("medium");
+        const confirmed = await askConfirm(`Удалить тариф «${tariffName}»?`);
+        if (!confirmed) return;
+
+        if (btnEl) btnEl.disabled = true;
+        try {
+          await apiRequest(`/api/webapp/owner/channels/${channelId}/tariffs/${tariffId}`, {
+            method: "DELETE",
+          });
+          const channel = state.ownerChannels.find((c) => c.id === channelId);
+          if (channel && Array.isArray(channel.tariffs)) {
+            channel.tariffs = channel.tariffs.filter((t) => t.id !== tariffId);
+          }
+          haptic.notify("success");
+          renderOwnerChannelSheetBody();
+          renderCabinetView();
+          showToast("Тариф удалён");
+        } catch (err) {
+          haptic.notify("error");
+          if (btnEl) btnEl.disabled = false;
+          showToast(err.message || "Не удалось удалить тариф", true);
+        }
+      }
+
+      async function handleRevokeSubscriber(channelId, subId, userLabel, btnEl) {
+        haptic.impact("medium");
+        const confirmed = await askConfirm(
+          `Точно аннулировать подписку пользователя ${userLabel} и удалить его из канала?`
+        );
+        if (!confirmed) return;
+
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.textContent = "Удаляем...";
+        }
+
+        try {
+          await apiRequest(`/api/webapp/owner/channels/${channelId}/subscribers/${subId}/revoke`, {
+            method: "POST",
+          });
+          const d = state.sheet.data;
+          if (d && d.channelId === channelId) {
+            d.subscribers = d.subscribers.filter((s) => s.id !== subId);
+            if (d.stats && d.stats.active_subscribers > 0) {
+              d.stats.active_subscribers -= 1;
+            }
+          }
+          const ch = state.ownerChannels.find((c) => c.id === channelId);
+          if (ch && Number(ch.active_subscribers) > 0) {
+            ch.active_subscribers -= 1;
+          }
+          haptic.notify("success");
+          renderOwnerChannelSheetBody();
+          renderCabinetView();
+          showToast("Подписка аннулирована");
+        } catch (err) {
+          haptic.notify("error");
+          if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.textContent = "Аннулировать";
+          }
+          showToast(err.message || "Не удалось аннулировать подписку", true);
+        }
+      }
+
+      /* ------------------------------------------------------------------
+         13. Bootstrap & Live Countdown Tick
+         ------------------------------------------------------------------ */
+
+      async function loadBootstrap({ silent = false } = {}) {
+        if (!silent) {
+          state.loading = true;
+          state.error = null;
+          renderSubscriptionsView();
+          renderCabinetView();
+        } else {
+          el.btnRefreshSubs.classList.add("is-spinning");
+          el.btnRefreshCabinet.classList.add("is-spinning");
+        }
+
+        try {
+          const data = await apiRequest("/api/webapp/bootstrap");
+          state.botUsername = data.bot_username || "";
+          state.user = data.user || null;
+          state.hasPlatformAccess = Boolean(data.has_platform_access);
+          state.platformSubscription = data.platform_subscription || null;
+          state.platformTariffs = Array.isArray(data.platform_tariffs) ? data.platform_tariffs : [];
+          state.subscriptions = Array.isArray(data.subscriptions) ? data.subscriptions : [];
+          state.ownerChannels = Array.isArray(data.channels)
+            ? data.channels
+            : (Array.isArray(data.owner_channels) ? data.owner_channels : []);
+          state.publicChannels = Array.isArray(data.public_channels) ? data.public_channels : [];
+          state.loading = false;
+          state.error = null;
+
+          renderHeaderUser();
+          renderSubscriptionsView();
+          renderCabinetView();
+
+          // Handle deep-link ?tgWebAppStartParam=ch_<id> once on initial launch
+          if (state.deepLinkChannelId && !state.deepLinkHandled) {
+            state.deepLinkHandled = true;
+            openChannelPaySheet(state.deepLinkChannelId);
+          }
+        } catch (err) {
+          state.loading = false;
+          if (!silent) {
+            state.error = err.message || "Проверьте подключение к сети и попробуйте снова.";
+            renderHeaderUser();
+            renderSubscriptionsView();
+            renderCabinetView();
+          } else {
+            showToast(err.message || "Не удалось обновить данные", true);
+          }
+        } finally {
+          el.btnRefreshSubs.classList.remove("is-spinning");
+          el.btnRefreshCabinet.classList.remove("is-spinning");
+        }
+      }
+
+      function startCountdownLoop() {
+        if (countdownTimerId !== null) clearInterval(countdownTimerId);
+        countdownTimerId = setInterval(() => {
+          const nodes = document.querySelectorAll("[data-countdown]");
+          if (!nodes.length) return;
+          nodes.forEach((node) => {
+            const iso = node.getAttribute("data-countdown");
+            const res = formatRemaining(iso);
+            if (node.textContent !== res.text) {
+              node.textContent = res.text;
+            }
+          });
+        }, 1000);
+      }
+
+      /* ------------------------------------------------------------------
+         14. Navigation & Delegated Event Wiring
+         ------------------------------------------------------------------ */
+
+      function switchTab(tabName) {
+        if (state.activeTab === tabName) return;
+        haptic.selection();
+        state.activeTab = tabName;
+
+        el.viewSubscriptions.classList.toggle("is-active", tabName === "subscriptions");
+        el.viewCabinet.classList.toggle("is-active", tabName === "cabinet");
+
+        document.querySelectorAll(".tab-item").forEach((btn) => {
+          const isCur = btn.dataset.tab === tabName;
+          btn.classList.toggle("is-active", isCur);
+          if (isCur) {
+            btn.setAttribute("aria-current", "page");
+          } else {
+            btn.removeAttribute("aria-current");
+          }
+        });
+
+        window.scrollTo({ top: 0, behavior: "instant" });
+      }
+
+      document.querySelectorAll(".tab-item").forEach((btn) => {
+        btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+      });
+
+      document.querySelectorAll("[data-subs-filter]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          haptic.selection();
+          state.subsFilter = btn.dataset.subsFilter;
+          renderSubscriptionsView();
+        });
+      });
+
+      el.btnRefreshSubs.addEventListener("click", () => {
+        haptic.impact("light");
+        loadBootstrap({ silent: !state.error });
+      });
+
+      el.btnRefreshCabinet.addEventListener("click", () => {
+        haptic.impact("light");
+        loadBootstrap({ silent: !state.error });
+      });
+
+      el.sheetBackdrop.addEventListener("click", (event) => {
+        if (event.target === el.sheetBackdrop) {
+          haptic.impact("light");
+          closeSheet();
+        }
+      });
+
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && state.sheet.open) {
+          closeSheet();
+        }
+      });
+
+      if (tg?.BackButton && typeof tg.BackButton.onClick === "function") {
+        tg.BackButton.onClick(() => {
+          if (state.sheet.open) {
+            haptic.impact("light");
+            closeSheet();
+          }
+        });
+      }
+
+      // Global delegated click handler
+      document.addEventListener("click", async (event) => {
+        const target = event.target.closest("[data-action]");
+        if (!target) return;
+        const action = target.dataset.action;
+
+        switch (action) {
+          case "retry-bootstrap":
+            haptic.impact("light");
+            loadBootstrap({ silent: false });
+            break;
+
+          case "close-sheet":
+            haptic.impact("light");
+            closeSheet();
+            break;
+
+          case "open-bot-chat":
+            if (state.botUsername) {
+              haptic.impact("light");
+              openTelegramUrl(`https://t.me/${state.botUsername}`);
+            }
+            break;
+
+          case "enter-channel": {
+            const subId = Number.parseInt(target.dataset.subId, 10);
+            const chId = Number.parseInt(target.dataset.channelId, 10);
+            handleEnterChannel(subId, chId, target);
+            break;
+          }
+
+          case "open-channel-pay": {
+            const chId = Number.parseInt(target.dataset.channelId, 10);
+            if (Number.isInteger(chId)) openChannelPaySheet(chId);
+            break;
+          }
+
+          case "select-channel-tariff": {
+            const tariffId = Number.parseInt(target.dataset.tariffId, 10);
+            if (state.sheet.data && Number.isInteger(tariffId)) {
+              haptic.selection();
+              state.sheet.data.selectedTariffId = tariffId;
+              renderChannelPaySheetBody();
+            }
+            break;
+          }
+
+          case "pay-channel-sbp":
+            handlePayChannelSbp();
+            break;
+
+          case "select-platform-tariff": {
+            const tariffId = Number.parseInt(target.dataset.tariffId, 10);
+            if (Number.isInteger(tariffId)) {
+              haptic.selection();
+              state.selectedPlatformTariffId = tariffId;
+              renderCabinetView();
+            }
+            break;
+          }
+
+          case "pay-platform":
+            handlePayPlatformSbp();
+            break;
+
+          case "open-sbp-link":
+            if (state.sheet.data?.paymentUrl) {
+              haptic.impact("medium");
+              openExternalUrl(state.sheet.data.paymentUrl);
+            }
+            break;
+
+          case "check-sbp-now":
+            haptic.impact("light");
+            checkPaymentStatus(true);
+            break;
+
+          case "open-paid-invite":
+            if (state.sheet.data?.inviteLink) {
+              haptic.impact("medium");
+              openTelegramUrl(state.sheet.data.inviteLink);
+            }
+            break;
+
+          case "finish-paid-sheet": {
+            const wasPlatform = state.sheet.data?.scope === "platform";
+            haptic.impact("light");
+            closeSheet();
+            if (wasPlatform) {
+              switchTab("cabinet");
+            }
+            loadBootstrap({ silent: true });
+            break;
+          }
+
+          case "retry-payment": {
+            const retryFn = state.sheet.data?.retryFn;
+            haptic.impact("light");
+            if (typeof retryFn === "function") {
+              retryFn();
+            } else {
+              closeSheet();
+            }
+            break;
+          }
+
+          case "copy-channel-link": {
+            const chId = Number.parseInt(target.dataset.channelId, 10);
+            const ch = state.ownerChannels.find((c) => c.id === chId);
+            if (!ch) break;
+            const link = getChannelDeeplink(ch);
+            const ok = await copyText(link);
+            if (ok) {
+              haptic.notify("success");
+              showToast("Ссылка скопирована");
+            } else {
+              haptic.notify("error");
+              showToast("Не удалось скопировать", true);
+            }
+            break;
+          }
+
+          case "open-owner-channel": {
+            const chId = Number.parseInt(target.dataset.channelId, 10);
+            if (Number.isInteger(chId)) openOwnerChannelSheet(chId);
+            break;
+          }
+
+          case "owner-subtab": {
+            const subTab = target.dataset.subtab;
+            if (!state.sheet.data || state.sheet.data.subTab === subTab) break;
+            haptic.selection();
+            state.sheet.data.subTab = subTab;
+            renderOwnerChannelSheetBody();
+            if (subTab === "subscribers" && !state.sheet.data.subscribersLoaded) {
+              loadOwnerChannelSubscribers(state.sheet.data.channelId);
+            }
+            break;
+          }
+
+          case "reload-subscribers":
+            if (state.sheet.data?.channelId) {
+              haptic.impact("light");
+              loadOwnerChannelSubscribers(state.sheet.data.channelId);
+            }
+            break;
+
+          case "toggle-create-tariff":
+            if (state.sheet.data) {
+              haptic.impact("light");
+              state.sheet.data.showCreateForm = !state.sheet.data.showCreateForm;
+              renderOwnerChannelSheetBody();
+            }
+            break;
+
+          case "duration-preset": {
+            const val = target.dataset.val ?? "";
+            if (state.sheet.data) {
+              haptic.selection();
+              state.sheet.data.formDraft.duration = val;
+              const input = document.getElementById("tariffDurationInput");
+              if (input) input.value = val;
+              const preview = document.getElementById("durationPreview");
+              const parsed = parseDurationInput(val);
+              if (preview) {
+                preview.innerHTML = parsed === null
+                  ? "Некорректный формат. Пример: 1 10 10 или 0"
+                  : `Срок: <strong>${escapeHtml(formatDuration(parsed))}</strong>`;
+              }
+              document.querySelectorAll("[data-action='duration-preset']").forEach((chip) => {
+                chip.classList.toggle("is-active", chip.dataset.val === val);
+              });
+            }
+            break;
+          }
+
+          case "toggle-tariff": {
+            const chId = Number.parseInt(target.dataset.channelId, 10);
+            const tId = Number.parseInt(target.dataset.tariffId, 10);
+            if (Number.isInteger(chId) && Number.isInteger(tId)) {
+              handleToggleTariff(chId, tId, target);
+            }
+            break;
+          }
+
+          case "delete-tariff": {
+            const chId = Number.parseInt(target.dataset.channelId, 10);
+            const tId = Number.parseInt(target.dataset.tariffId, 10);
+            const tName = target.dataset.tariffName || `#${tId}`;
+            if (Number.isInteger(chId) && Number.isInteger(tId)) {
+              handleDeleteTariff(chId, tId, tName, target);
+            }
+            break;
+          }
+
+          case "revoke-subscriber": {
+            const chId = Number.parseInt(target.dataset.channelId, 10);
+            const subId = Number.parseInt(target.dataset.subId, 10);
+            const label = target.dataset.userLabel || `#${subId}`;
+            if (Number.isInteger(chId) && Number.isInteger(subId)) {
+              handleRevokeSubscriber(chId, subId, label, target);
+            }
+            break;
+          }
+        }
+      });
+
+      // Delegated form submit & live duration preview input
+      document.addEventListener("submit", (event) => {
+        if (event.target && event.target.id === "createTariffForm") {
+          handleCreateTariffSubmit(event);
+        }
+      });
+
+      document.addEventListener("input", (event) => {
+        const t = event.target;
+        if (!t || !state.sheet.data?.formDraft) return;
+        if (t.id === "tariffNameInput") {
+          state.sheet.data.formDraft.name = t.value;
+        } else if (t.id === "tariffPriceInput") {
+          state.sheet.data.formDraft.priceRub = t.value;
+        } else if (t.id === "tariffDurationInput") {
+          state.sheet.data.formDraft.duration = t.value;
+          const preview = document.getElementById("durationPreview");
+          const parsed = parseDurationInput(t.value);
+          if (preview) {
+            preview.innerHTML = parsed === null
+              ? "Некорректный формат. Пример: 1 10 10 или 0"
+              : `Срок: <strong>${escapeHtml(formatDuration(parsed))}</strong>`;
+          }
+          document.querySelectorAll("[data-action='duration-preset']").forEach((chip) => {
+            chip.classList.toggle("is-active", chip.dataset.val === t.value.trim());
+          });
+        }
+      });
+
+      /* ------------------------------------------------------------------
+         15. Boot
+         ------------------------------------------------------------------ */
+
+      initTelegramChrome();
+      renderHeaderUser();
+      startCountdownLoop();
+      loadBootstrap({ silent: false });
+    })();
+  </script>
+</body>
+</html>

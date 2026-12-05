@@ -119,3 +119,20 @@ class CheckPlatformPaymentCB(CallbackData, prefix="chkp"):
     """Check status of a pending SBP payment for platform SaaS access."""
 
     payment_id: int
+
+
+class RevokeSubCB(CallbackData, prefix="rvksub"):
+    """Revoke (annul) an active channel subscription with confirmation."""
+
+    channel_id: int
+    subscription_id: int
+    confirm: bool = False
+    page: int = 1
+
+
+class RevokePlatformSubCB(CallbackData, prefix="rvkpl"):
+    """Revoke an owner's active platform SaaS subscription with confirmation."""
+
+    user_id: int
+    confirm: bool = False
+    offset: int = 0

@@ -10,11 +10,12 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import BotCommand, Update
+from aiogram.types import BotCommand, MenuButtonWebApp, Update, WebAppInfo
 from fastapi import FastAPI, Header, HTTPException, Query, Request, status
 from pydantic import ValidationError
 from sqlalchemy import text
 
+from api.webapp_routes import router as webapp_router
 from bot.database import PaymentScope, PaymentStatus, requests as db
 from bot.runtime import get_runtime, shutdown_runtime
 from bot.services import (
@@ -148,6 +149,7 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+app.include_router(webapp_router)
 
 
 @app.get("/")
@@ -576,10 +578,17 @@ async def set_telegram_webhook(
     if "my_chat_member" not in allowed_updates:
         allowed_updates.append("my_chat_member")
     webhook_url = runtime.settings.webhook_endpoint
+    webapp_url = runtime.settings.webapp_url
 
     try:
         await runtime.bot.set_my_commands(
             [BotCommand(command="start", description="Главное меню")]
+        )
+        await runtime.bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(
+                text="Открыть App",
+                web_app=WebAppInfo(url=webapp_url),
+            )
         )
         await runtime.bot.set_webhook(
             url=webhook_url,
@@ -595,10 +604,11 @@ async def set_telegram_webhook(
             detail=f"Telegram API error: {exc}",
         ) from exc
 
-    logger.info("Registered Telegram webhook at %s", webhook_info.url)
+    logger.info("Registered Telegram webhook at %s (webapp=%s)", webhook_info.url, webapp_url)
     return {
         "ok": True,
         "webhook_url": webhook_info.url,
+        "webapp_url": webapp_url,
         "pending_update_count": webhook_info.pending_update_count,
         "allowed_updates": allowed_updates,
     }

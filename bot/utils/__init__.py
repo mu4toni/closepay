@@ -23,6 +23,11 @@ from bot.utils.formatting import (
     safe_edit_text,
     utcnow,
 )
+from bot.utils.webapp_auth import (
+    get_db_session,
+    get_webapp_user,
+    verify_telegram_init_data,
+)
 
 __all__ = [
     "CryptoError",
@@ -39,6 +44,8 @@ __all__ = [
     "format_duration",
     "format_duration_minutes",
     "format_tariff_prices",
+    "get_db_session",
+    "get_webapp_user",
     "mask_secret",
     "parse_duration_input",
     "redact_secrets",
@@ -46,4 +53,5 @@ __all__ = [
     "safe_answer_callback",
     "safe_edit_text",
     "utcnow",
+    "verify_telegram_init_data",
 ]

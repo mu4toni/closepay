@@ -101,13 +101,20 @@ def _is_channel_sbp_enabled(channel: Channel, settings: Settings | None) -> bool
     )
 
 
+def _is_channel_stars_enabled(channel: Channel, settings: Settings | None) -> bool:
+    """Allow Telegram Stars on a channel only if its owner is in settings.ADMIN_IDS."""
+    if settings is None or channel.owner is None:
+        return False
+    return channel.owner.telegram_id in settings.ADMIN_IDS
+
+
 async def _build_paywall_view(
     session: AsyncSession,
     *,
     channel_id: int,
     user_id: int,
     settings: Settings | None = None,
-) -> tuple[str, list[Tariff] | None, bool, bool]:
+) -> tuple[str, list[Tariff] | None, bool, bool, bool]:
     channel = await db.get_channel_by_id(session, channel_id)
     if channel is None:
         return (
@@ -115,9 +122,11 @@ async def _build_paywall_view(
             None,
             False,
             False,
+            False,
         )
 
     sbp_enabled = _is_channel_sbp_enabled(channel, settings)
+    stars_enabled = _is_channel_stars_enabled(channel, settings)
     active_sub = await db.get_active_subscription(
         session,
         user_id=user_id,
@@ -144,16 +153,24 @@ async def _build_paywall_view(
                 [],
                 True,
                 sbp_enabled,
+                stars_enabled,
             )
         return (
             "❌ Канал не найден или временно приостановил приём новых подписчиков.",
             None,
             False,
             False,
+            False,
         )
 
     tariffs = await db.get_channel_tariffs(session, channel.id, active_only=True)
-    if not tariffs:
+    payable_tariffs = [
+        t
+        for t in tariffs
+        if (sbp_enabled and (t.price_rub or 0) > 0)
+        or (stars_enabled and (t.price_stars or 0) > 0)
+    ]
+    if not payable_tariffs:
         if active_sub is not None:
             expiry_info = (
                 "✨ <i>У вас действует бессрочная подписка на этот канал.</i>"
@@ -166,16 +183,18 @@ async def _build_paywall_view(
             return (
                 f"📢 <b>{escape_html(channel.title)}</b>\n\n"
                 f"{expiry_info}\n\n"
-                "Активных тарифов для продления сейчас нет, но вы можете получить "
+                "Доступных для оплаты тарифов сейчас нет, но вы можете получить "
                 "одноразовую ссылку для входа в канал:",
                 [],
                 True,
                 sbp_enabled,
+                stars_enabled,
             )
         return (
             f"📢 <b>{escape_html(channel.title)}</b>\n\n"
-            "К сожалению, для этого канала пока нет активных тарифов.",
+            "К сожалению, для этого канала пока нет доступных способов оплаты или активных тарифов.",
             None,
+            False,
             False,
             False,
         )
@@ -183,6 +202,13 @@ async def _build_paywall_view(
     parts = [f"📢 <b>{escape_html(channel.title)}</b>"]
     if channel.description:
         parts.append(escape_html(channel.description))
+
+    if sbp_enabled and stars_enabled:
+        methods_text = "через <b>СБП (₽)</b> или <b>Telegram Stars (⭐)</b>"
+    elif sbp_enabled:
+        methods_text = "по <b>СБП (₽)</b>"
+    else:
+        methods_text = "через <b>Telegram Stars (⭐)</b>"
 
     if active_sub is not None:
         if active_sub.expires_at is None:
@@ -193,25 +219,14 @@ async def _build_paywall_view(
                 f"<b>{format_datetime(active_sub.expires_at)}</b>. "
                 "При оплате новый срок прибавится к текущему.</i>"
             )
-        if sbp_enabled:
-            parts.append(
-                "Вы можете получить новую ссылку для входа без повторной оплаты или "
-                "выбрать тариф для продления (<b>СБП ₽</b> или <b>Telegram Stars ⭐</b>):"
-            )
-        else:
-            parts.append(
-                "Вы можете получить новую ссылку для входа без повторной оплаты или "
-                "выбрать тариф для продления через <b>Telegram Stars (⭐)</b>:"
-            )
+        parts.append(
+            "Вы можете получить новую ссылку для входа без повторной оплаты или "
+            f"выбрать тариф для продления {methods_text}:"
+        )
     else:
-        if sbp_enabled:
-            parts.append(
-                "Выберите тариф для оплаты через <b>СБП (₽)</b> или <b>Telegram Stars (⭐)</b>:"
-            )
-        else:
-            parts.append("Выберите тариф для оплаты через <b>Telegram Stars (⭐)</b>:")
+        parts.append(f"Выберите тариф для оплаты {methods_text}:")
 
-    return "\n\n".join(parts), tariffs, has_active, sbp_enabled
+    return "\n\n".join(parts), payable_tariffs, has_active, sbp_enabled, stars_enabled
 
 
 # ---------------------------------------------------------------------------
@@ -246,7 +261,7 @@ async def cmd_start_deeplink(
         )
         return
 
-    text, tariffs, has_active, sbp_enabled = await _build_paywall_view(
+    text, tariffs, has_active, sbp_enabled, stars_enabled = await _build_paywall_view(
         session,
         channel_id=channel_id,
         user_id=user.id,
@@ -263,6 +278,7 @@ async def cmd_start_deeplink(
             tariffs,
             has_active_subscription=has_active,
             sbp_enabled=sbp_enabled,
+            stars_enabled=stars_enabled,
         ),
     )
 
@@ -283,7 +299,7 @@ async def cb_open_channel_paywall(
         full_name=callback.from_user.full_name,
     )
 
-    text, tariffs, has_active, sbp_enabled = await _build_paywall_view(
+    text, tariffs, has_active, sbp_enabled, stars_enabled = await _build_paywall_view(
         session,
         channel_id=callback_data.channel_id,
         user_id=user.id,
@@ -295,6 +311,7 @@ async def cb_open_channel_paywall(
             tariffs,
             has_active_subscription=has_active,
             sbp_enabled=sbp_enabled,
+            stars_enabled=stars_enabled,
         )
         if tariffs is not None
         else back_to_main_kb()
@@ -418,9 +435,10 @@ async def _show_catalog_page(
                 rub_prices = [t.price_rub for t in active_tariffs if (t.price_rub or 0) > 0]
                 if rub_prices:
                     price_hints.append(f"от {min(rub_prices)} ₽")
-            stars_prices = [t.price_stars for t in active_tariffs if (t.price_stars or 0) > 0]
-            if stars_prices:
-                price_hints.append(f"от {min(stars_prices)} ⭐")
+            if _is_channel_stars_enabled(ch, settings):
+                stars_prices = [t.price_stars for t in active_tariffs if (t.price_stars or 0) > 0]
+                if stars_prices:
+                    price_hints.append(f"от {min(stars_prices)} ⭐")
             price_str = f" — {' / '.join(price_hints)}" if price_hints else ""
 
             entry = f"{idx}. <b>{escape_html(ch.title)}</b>{price_str}"
@@ -644,9 +662,14 @@ async def _start_sbp_payment(
             channel.id,
             exc,
         )
+        fallback_hint = (
+            " Попробуйте Telegram Stars."
+            if _is_channel_stars_enabled(channel, settings)
+            else " Попробуйте позже."
+        )
         await safe_answer_callback(
             callback,
-            "Оплата по СБП для этого канала временно недоступна. Попробуйте Telegram Stars.",
+            f"Оплата по СБП для этого канала временно недоступна.{fallback_hint}",
             show_alert=True,
         )
         return
@@ -711,9 +734,14 @@ async def _start_sbp_payment(
             db_payment,
             status=PaymentStatus.FAILED.value,
         )
+        retry_hint = (
+            "Попробуйте позже или выберите другой способ."
+            if _is_channel_stars_enabled(channel, settings)
+            else "Попробуйте ещё раз чуть позже."
+        )
         await safe_answer_callback(
             callback,
-            "Не удалось создать платёж по СБП. Попробуйте позже или выберите другой способ.",
+            f"Не удалось создать платёж по СБП. {retry_hint}",
             show_alert=True,
         )
         return
@@ -775,7 +803,9 @@ async def cb_buy_tariff(
         return
 
     sbp_available = _is_channel_sbp_enabled(channel, settings) and (tariff.price_rub or 0) > 0
-    stars_available = (tariff.price_stars or 0) > 0
+    stars_available = (
+        _is_channel_stars_enabled(channel, settings) and (tariff.price_stars or 0) > 0
+    )
 
     if sbp_available and stars_available:
         duration_label = format_duration(tariff.effective_duration_minutes)
@@ -790,7 +820,12 @@ async def cb_buy_tariff(
             await safe_edit_text(
                 callback.message,
                 text,
-                reply_markup=payment_method_kb(channel.id, tariff),
+                reply_markup=payment_method_kb(
+                    channel.id,
+                    tariff,
+                    sbp_enabled=sbp_available,
+                    stars_enabled=stars_available,
+                ),
             )
         await safe_answer_callback(callback)
         return
@@ -817,7 +852,7 @@ async def cb_buy_tariff(
 
     await safe_answer_callback(
         callback,
-        "Для этого тарифа нет доступных способов оплаты.",
+        "Для этого тарифа нет доступных способов оплаты (владелец канала не настроил СБП).",
         show_alert=True,
     )
 
@@ -864,6 +899,13 @@ async def cb_select_payment_method(
         return
 
     if callback_data.method == "stars":
+        if not _is_channel_stars_enabled(channel, settings):
+            await safe_answer_callback(
+                callback,
+                "Оплата через Telegram Stars для этого канала недоступна. Используйте СБП.",
+                show_alert=True,
+            )
+            return
         await _send_stars_invoice(
             callback,
             bot=bot,
@@ -1052,6 +1094,7 @@ async def cb_check_sbp_payment(
 async def process_pre_checkout_query(
     pre_checkout_query: PreCheckoutQuery,
     session: AsyncSession,
+    settings: Settings | None = None,
 ) -> None:
     parsed = _parse_invoice_payload(pre_checkout_query.invoice_payload)
     if parsed is None:
@@ -1069,6 +1112,13 @@ async def process_pre_checkout_query(
         await pre_checkout_query.answer(
             ok=False,
             error_message="Канал временно недоступен для оплаты.",
+        )
+        return
+
+    if not _is_channel_stars_enabled(channel, settings):
+        await pre_checkout_query.answer(
+            ok=False,
+            error_message="Оплата через Telegram Stars для этого канала недоступна. Используйте СБП.",
         )
         return
 
@@ -1279,12 +1329,11 @@ async def process_chat_join_request(
             text=(
                 f"🔒 <b>Доступ в канал «{escape_html(channel.title)}» — по подписке</b>\n\n"
                 "Ваша заявка на вступление отклонена, так как у вас нет действующей подписки.\n"
-                "Нажмите кнопку ниже, чтобы выбрать тариф и оплатить доступ через "
-                "<b>Telegram Stars (⭐)</b>:"
+                "Нажмите кнопку ниже, чтобы выбрать тариф и оплатить доступ:"
             ),
             reply_markup=renew_subscription_kb(
                 channel.id,
-                button_text="⭐ Оплатить доступ",
+                button_text="💳 Оплатить доступ",
             ),
         )
     except (TelegramForbiddenError, TelegramBadRequest, TelegramAPIError) as exc:

@@ -75,3 +75,9 @@ class PlatformGrantAccessStates(StatesGroup):
 
     waiting_for_user = State()
     waiting_for_days = State()
+
+
+class PlatformRevokeAccessStates(StatesGroup):
+    """FSM states for manually revoking a user's platform SaaS access."""
+
+    waiting_for_user = State()

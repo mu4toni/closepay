@@ -4,6 +4,7 @@ import logging
 import re
 
 from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
@@ -11,15 +12,19 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from bot.config import Settings
 from bot.database import requests as db
-from bot.database.models import PlatformTariff, User
+from bot.database.models import PlatformSubscription, PlatformTariff, SubscriptionStatus, User
 from bot.keyboards import (
     MenuCB,
+    RevokePlatformSubCB,
     SuperAdminCB,
     TariffDurationCB,
     cancel_fsm_kb,
+    renew_platform_access_kb,
     super_admin_admins_kb,
     super_admin_channels_kb,
     super_admin_kb,
+    super_admin_revoke_platform_confirm_kb,
+    super_admin_saas_owners_kb,
     super_admin_saas_tariff_card_kb,
     super_admin_saas_tariffs_kb,
     super_admin_stats_kb,
@@ -29,6 +34,7 @@ from bot.services import SubscriptionCheckResult, check_subscriptions
 from bot.states import (
     AdminManageStates,
     PlatformGrantAccessStates,
+    PlatformRevokeAccessStates,
     PlatformTariffCreateStates,
     PlatformTariffEditStates,
 )
@@ -40,6 +46,7 @@ from bot.utils import (
     parse_duration_input,
     safe_answer_callback,
     safe_edit_text,
+    utcnow,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,6 +54,7 @@ logger = logging.getLogger(__name__)
 router = Router(name="super_admin")
 
 CHANNELS_PAGE_SIZE = 20
+OWNERS_PAGE_SIZE = 10
 MAX_SAAS_TARIFF_NAME_LENGTH = 128
 MIN_SAAS_RUB_PRICE = 1
 MAX_SAAS_RUB_PRICE = 1_000_000
@@ -743,6 +751,7 @@ async def cb_saas_tariff_view(
         PlatformTariffEditStates.waiting_for_duration,
         PlatformGrantAccessStates.waiting_for_user,
         PlatformGrantAccessStates.waiting_for_days,
+        PlatformRevokeAccessStates.waiting_for_user,
     ),
     MenuCB.filter(F.action == "cancel"),
 )
@@ -754,6 +763,7 @@ async def cb_cancel_saas_fsm(
 ) -> None:
     data = await state.get_data()
     tariff_id = data.get("saas_tariff_id")
+    return_to = data.get("saas_return_to")
     await state.clear()
 
     if not await _has_admin_access(session, callback.from_user.id, settings):
@@ -761,6 +771,24 @@ async def cb_cancel_saas_fsm(
         return
 
     if isinstance(callback.message, Message):
+        if return_to == "owners":
+            text, subs, safe_offset, total_count = await _render_saas_owners_view(
+                session,
+                offset=0,
+            )
+            await safe_edit_text(
+                callback.message,
+                text,
+                reply_markup=super_admin_saas_owners_kb(
+                    subs,
+                    offset=safe_offset,
+                    total_count=total_count,
+                    page_size=OWNERS_PAGE_SIZE,
+                ),
+            )
+            await safe_answer_callback(callback, "Действие отменено.")
+            return
+
         if isinstance(tariff_id, int):
             tariff = await db.get_platform_tariff_by_id(session, tariff_id)
             if tariff is not None:
@@ -1624,4 +1652,359 @@ async def process_saas_grant_days(
     await message.answer(
         _render_saas_tariffs_list(tariffs, notice=notice),
         reply_markup=super_admin_saas_tariffs_kb(tariffs),
+    )
+
+
+# --- Active Platform SaaS Owners & Revoke Platform Access ---
+
+
+def _format_owner_label(user: User) -> str:
+    safe_name = escape_html(user.full_name)
+    if user.username:
+        return f"@{escape_html(user.username)} ({safe_name}, <code>{user.telegram_id}</code>)"
+    return f"{safe_name} (<code>{user.telegram_id}</code>)"
+
+
+async def _render_saas_owners_view(
+    session: AsyncSession,
+    *,
+    offset: int = 0,
+    notice: str | None = None,
+) -> tuple[str, list[PlatformSubscription], int, int]:
+    safe_offset = max(0, offset)
+    total_count = await db.count_active_platform_subscriptions(session)
+    if total_count > 0 and safe_offset >= total_count:
+        safe_offset = max(0, ((total_count - 1) // OWNERS_PAGE_SIZE) * OWNERS_PAGE_SIZE)
+
+    subscriptions = await db.get_active_platform_subscriptions(
+        session,
+        limit=OWNERS_PAGE_SIZE,
+        offset=safe_offset,
+    )
+
+    lines = ["👥 <b>Активные владельцы с SaaS-доступом</b>"]
+    if notice:
+        lines.append(f"\n{notice}")
+
+    if total_count == 0:
+        lines.append("\nАктивных платных/выданных подписок на доступ к боту сейчас нет.")
+    else:
+        current_page = (safe_offset // OWNERS_PAGE_SIZE) + 1
+        total_pages = max(1, (total_count + OWNERS_PAGE_SIZE - 1) // OWNERS_PAGE_SIZE)
+        lines.append(
+            f"Всего активных: <b>{total_count}</b> · Стр. <b>{current_page}/{total_pages}</b>\n"
+        )
+        for idx, sub in enumerate(subscriptions, start=safe_offset + 1):
+            owner_label = (
+                _format_owner_label(sub.user)
+                if sub.user is not None
+                else f"Пользователь #{sub.user_id}"
+            )
+            tariff_label = (
+                escape_html(sub.tariff.name)
+                if sub.tariff is not None
+                else "Выдано вручную"
+            )
+            expiry_label = (
+                "Навсегда"
+                if sub.expires_at is None
+                else f"до {format_datetime(sub.expires_at)}"
+            )
+            lines.append(
+                f"{idx}. <b>{owner_label}</b>\n"
+                f"    💼 {tariff_label} · 📅 {expiry_label}"
+            )
+        lines.append(
+            "\nНажмите на владельца ниже, чтобы аннулировать его доступ к функциям бота:"
+        )
+
+    return "\n".join(lines), subscriptions, safe_offset, total_count
+
+
+def _build_revoke_platform_confirm_text(
+    target_user: User | None,
+    user_id: int,
+    platform_sub: PlatformSubscription,
+    *,
+    is_privileged: bool,
+) -> str:
+    owner_label = _format_owner_label(target_user) if target_user is not None else f"Пользователь #{user_id}"
+    expiry_label = (
+        "Навсегда"
+        if platform_sub.expires_at is None
+        else f"до {format_datetime(platform_sub.expires_at)}"
+    )
+    extra_note = (
+        "\n\nℹ️ <i>Этот пользователь является администратором платформы — его каналы не будут "
+        "приостановлены, а права администратора нужно при необходимости снять отдельно в разделе «👮 Админы».</i>"
+        if is_privileged
+        else "\n\n<i>Все активные каналы владельца будут автоматически приостановлены.</i>"
+    )
+    return (
+        "⚠️ <b>Подтверждение аннулирования SaaS-доступа</b>\n\n"
+        f"👤 Владелец: <b>{owner_label}</b>\n"
+        f"📅 Текущий доступ: <b>{expiry_label}</b>\n\n"
+        "Точно аннулировать доступ этого владельца к функциям бота?"
+        f"{extra_note}"
+    )
+
+
+@router.callback_query(SuperAdminCB.filter(F.action == "saas_owners"))
+async def cb_saas_owners_list(
+    callback: CallbackQuery,
+    callback_data: SuperAdminCB,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    if not await _has_admin_access(session, callback.from_user.id, settings):
+        await safe_answer_callback(callback, "⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await state.clear()
+    text, subscriptions, safe_offset, total_count = await _render_saas_owners_view(
+        session,
+        offset=callback_data.target_id,
+    )
+    if isinstance(callback.message, Message):
+        await safe_edit_text(
+            callback.message,
+            text,
+            reply_markup=super_admin_saas_owners_kb(
+                subscriptions,
+                offset=safe_offset,
+                total_count=total_count,
+                page_size=OWNERS_PAGE_SIZE,
+            ),
+        )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(RevokePlatformSubCB.filter())
+async def cb_saas_revoke_platform_access(
+    callback: CallbackQuery,
+    callback_data: RevokePlatformSubCB,
+    bot: Bot,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    if not await _has_admin_access(session, callback.from_user.id, settings):
+        await safe_answer_callback(callback, "⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await state.clear()
+    target_user = await db.get_user_by_id(session, callback_data.user_id)
+    platform_sub = await db.get_platform_subscription(session, callback_data.user_id)
+    now = utcnow()
+    is_active = (
+        platform_sub is not None
+        and platform_sub.status == SubscriptionStatus.ACTIVE.value
+        and (platform_sub.expires_at is None or platform_sub.expires_at > now)
+    )
+    if not is_active or platform_sub is None:
+        text, subscriptions, safe_offset, total_count = await _render_saas_owners_view(
+            session,
+            offset=callback_data.offset,
+        )
+        if isinstance(callback.message, Message):
+            await safe_edit_text(
+                callback.message,
+                text,
+                reply_markup=super_admin_saas_owners_kb(
+                    subscriptions,
+                    offset=safe_offset,
+                    total_count=total_count,
+                    page_size=OWNERS_PAGE_SIZE,
+                ),
+            )
+        await safe_answer_callback(
+            callback,
+            "Активный SaaS-доступ этого пользователя не найден.",
+            show_alert=True,
+        )
+        return
+
+    root_admin_ids = set(_get_root_admin_ids(settings))
+    is_privileged = bool(
+        target_user is not None
+        and (target_user.is_admin or target_user.telegram_id in root_admin_ids)
+    )
+
+    if not callback_data.confirm:
+        confirm_text = _build_revoke_platform_confirm_text(
+            target_user,
+            callback_data.user_id,
+            platform_sub,
+            is_privileged=is_privileged,
+        )
+        if isinstance(callback.message, Message):
+            await safe_edit_text(
+                callback.message,
+                confirm_text,
+                reply_markup=super_admin_revoke_platform_confirm_kb(
+                    callback_data.user_id,
+                    offset=callback_data.offset,
+                ),
+            )
+        await safe_answer_callback(callback)
+        return
+
+    revoked_sub, paused_count = await db.revoke_platform_access(
+        session,
+        callback_data.user_id,
+        pause_channels=not is_privileged,
+    )
+    if revoked_sub is None:
+        await safe_answer_callback(callback, "Подписка не найдена.", show_alert=True)
+        return
+
+    owner_label = (
+        _format_owner_label(target_user)
+        if target_user is not None
+        else f"Пользователь #{callback_data.user_id}"
+    )
+
+    if target_user is not None:
+        dm_lines = [
+            "🚫 <b>Ваш доступ владельца к функциям бота аннулирован администратором.</b>"
+        ]
+        if paused_count > 0:
+            dm_lines.append(
+                f"⏸ Ваши подключённые каналы (<b>{paused_count}</b>) временно приостановлены."
+            )
+        dm_lines.append(
+            "\nВы можете снова оформить доступ владельца в любое время:"
+        )
+        try:
+            await bot.send_message(
+                chat_id=target_user.telegram_id,
+                text="\n".join(dm_lines),
+                reply_markup=renew_platform_access_kb(),
+            )
+        except (TelegramForbiddenError, TelegramBadRequest, TelegramAPIError) as exc:
+            logger.warning(
+                "Could not notify user=%s about revoked platform access: %s",
+                target_user.telegram_id,
+                exc,
+            )
+
+    notice = f"🚫 SaaS-доступ пользователя <b>{owner_label}</b> аннулирован."
+    if paused_count > 0:
+        notice += f" Приостановлено каналов: <b>{paused_count}</b>."
+
+    text, subscriptions, safe_offset, total_count = await _render_saas_owners_view(
+        session,
+        offset=callback_data.offset,
+        notice=notice,
+    )
+    if isinstance(callback.message, Message):
+        await safe_edit_text(
+            callback.message,
+            text,
+            reply_markup=super_admin_saas_owners_kb(
+                subscriptions,
+                offset=safe_offset,
+                total_count=total_count,
+                page_size=OWNERS_PAGE_SIZE,
+            ),
+        )
+    await safe_answer_callback(callback, "Доступ аннулирован.")
+
+
+@router.callback_query(SuperAdminCB.filter(F.action == "saas_revoke_manual"))
+async def cb_saas_revoke_manual_start(
+    callback: CallbackQuery,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    if not await _has_admin_access(session, callback.from_user.id, settings):
+        await safe_answer_callback(callback, "⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await state.clear()
+    await state.set_state(PlatformRevokeAccessStates.waiting_for_user)
+    await state.update_data(saas_return_to="owners")
+    text = (
+        "🚫 <b>Аннулирование SaaS-доступа владельца</b>\n\n"
+        "Введите <b>Telegram ID</b> (например, <code>123456789</code>) "
+        "или <b>@username</b> владельца канала:"
+    )
+    if isinstance(callback.message, Message):
+        await safe_edit_text(callback.message, text, reply_markup=cancel_fsm_kb())
+    await safe_answer_callback(callback)
+
+
+@router.message(PlatformRevokeAccessStates.waiting_for_user, F.text)
+async def process_saas_revoke_user(
+    message: Message,
+    session: AsyncSession,
+    state: FSMContext,
+    settings: Settings | None = None,
+) -> None:
+    if message.from_user is None or message.text is None:
+        return
+    if not await _has_admin_access(session, message.from_user.id, settings):
+        await state.clear()
+        return
+
+    raw_input = message.text.strip()
+    target_user: User | None = None
+
+    if raw_input.isdigit() and int(raw_input) > 0:
+        target_user = await db.get_user_by_telegram_id(session, int(raw_input))
+    elif _USERNAME_RE.fullmatch(raw_input):
+        target_user = await db.get_user_by_username(session, raw_input)
+    else:
+        await message.answer(
+            "❌ Введите числовой <b>Telegram ID</b> или <b>@username</b> пользователя:",
+            reply_markup=cancel_fsm_kb(),
+        )
+        return
+
+    if target_user is None:
+        await message.answer(
+            f"❌ Пользователь <b>{escape_html(raw_input)}</b> не найден в базе бота. "
+            "Попробуйте другой Telegram ID или @username:",
+            reply_markup=cancel_fsm_kb(),
+        )
+        return
+
+    platform_sub = await db.get_platform_subscription(session, target_user.id)
+    now = utcnow()
+    is_active = (
+        platform_sub is not None
+        and platform_sub.status == SubscriptionStatus.ACTIVE.value
+        and (platform_sub.expires_at is None or platform_sub.expires_at > now)
+    )
+    if not is_active or platform_sub is None:
+        await message.answer(
+            f"ℹ️ У пользователя <b>{_format_owner_label(target_user)}</b> нет активной "
+            "SaaS-подписки на доступ к боту.\n"
+            "Введите другого пользователя или нажмите «❌ Отмена»:",
+            reply_markup=cancel_fsm_kb(),
+        )
+        return
+
+    await state.clear()
+    root_admin_ids = set(_get_root_admin_ids(settings))
+    is_privileged = target_user.is_admin or target_user.telegram_id in root_admin_ids
+    confirm_text = _build_revoke_platform_confirm_text(
+        target_user,
+        target_user.id,
+        platform_sub,
+        is_privileged=is_privileged,
+    )
+    await message.answer(
+        confirm_text,
+        reply_markup=super_admin_revoke_platform_confirm_kb(target_user.id, offset=0),
+    )
+
+
+@router.message(PlatformRevokeAccessStates.waiting_for_user)
+async def process_saas_revoke_user_invalid(message: Message) -> None:
+    await message.answer(
+        "⚠️ Отправьте числовой <b>Telegram ID</b> или <b>@username</b> пользователя текстом.",
+        reply_markup=cancel_fsm_kb(),
     )

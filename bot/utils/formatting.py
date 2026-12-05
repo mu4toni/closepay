@@ -133,7 +133,7 @@ def format_tariff_prices(
     if include_stars and price_stars is not None and price_stars > 0:
         parts.append(f"{price_stars} ⭐")
     if not parts:
-        return "0 ⭐"
+        return "0 ₽" if not include_stars else "0 ⭐"
     return " / ".join(parts)
 
 

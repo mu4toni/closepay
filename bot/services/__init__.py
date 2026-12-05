@@ -19,7 +19,11 @@ from bot.services.payments import (
     get_sbp_provider,
     register_sbp_provider,
 )
-from bot.services.scheduler import SubscriptionCheckResult, check_subscriptions
+from bot.services.scheduler import (
+    SubscriptionCheckResult,
+    check_subscriptions,
+    kick_user_from_channel,
+)
 
 __all__ = [
     "BaseSBPProvider",
@@ -40,5 +44,6 @@ __all__ = [
     "format_platform_access_granted_text",
     "fulfill_paid_subscription",
     "get_sbp_provider",
+    "kick_user_from_channel",
     "register_sbp_provider",
 ]

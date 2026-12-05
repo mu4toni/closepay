@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Collection
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from bot.database.models import (
     Channel,
+    PlatformSubscription,
     PlatformTariff,
     Subscription,
     SubscriptionStatus,
@@ -28,6 +30,8 @@ from bot.keyboards.callbacks import (
     OwnerTariffCB,
     PayMethodCB,
     PlatformPayMethodCB,
+    RevokePlatformSubCB,
+    RevokeSubCB,
     SubscriberChannelCB,
     SubscriberInviteCB,
     SuperAdminCB,
@@ -41,8 +45,29 @@ from bot.utils.formatting import (
 )
 
 
-def main_menu_kb(*, is_admin: bool = False) -> InlineKeyboardMarkup:
+def _resolve_webapp_url(webapp_url: str | None) -> str | None:
+    if webapp_url:
+        cleaned = webapp_url.strip().rstrip("/")
+        return cleaned if cleaned.startswith("https://") else None
+    raw_webhook = (os.getenv("WEBHOOK_URL") or "").strip()
+    if not raw_webhook.startswith("https://"):
+        return None
+    base = raw_webhook.removesuffix("/api/webhook").rstrip("/")
+    return f"{base}/webapp"
+
+
+def main_menu_kb(
+    *,
+    is_admin: bool = False,
+    webapp_url: str | None = None,
+) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
+    resolved_webapp_url = _resolve_webapp_url(webapp_url)
+    if resolved_webapp_url:
+        builder.button(
+            text="◼️ Открыть приложение",
+            web_app=WebAppInfo(url=resolved_webapp_url),
+        )
     builder.button(
         text="🛍 Каталог каналов",
         callback_data=MenuCB(action="catalog"),
@@ -112,7 +137,12 @@ def my_channels_kb(channels: list[Channel]) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-def channel_card_kb(channel: Channel, tariffs: list[Tariff]) -> InlineKeyboardMarkup:
+def channel_card_kb(
+    channel: Channel,
+    tariffs: list[Tariff],
+    *,
+    allow_stars: bool = True,
+) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
@@ -128,7 +158,11 @@ def channel_card_kb(channel: Channel, tariffs: list[Tariff]) -> InlineKeyboardMa
     for tariff in tariffs:
         status_icon = "✅" if tariff.is_active else "⏸"
         duration = format_duration(tariff.effective_duration_minutes)
-        prices = format_tariff_prices(tariff.price_stars, tariff.price_rub)
+        prices = format_tariff_prices(
+            tariff.price_stars,
+            tariff.price_rub,
+            include_stars=allow_stars,
+        )
         rows.append(
             [
                 InlineKeyboardButton(
@@ -277,7 +311,31 @@ def tariff_card_kb(
     tariff: Tariff,
     *,
     can_delete: bool,
+    allow_stars: bool = True,
 ) -> InlineKeyboardMarkup:
+    price_row: list[InlineKeyboardButton] = []
+    if allow_stars:
+        price_row.append(
+            InlineKeyboardButton(
+                text="⭐ Цена (Stars)",
+                callback_data=OwnerTariffCB(
+                    action="edit_price",
+                    channel_id=channel_id,
+                    tariff_id=tariff.id,
+                ).pack(),
+            )
+        )
+    price_row.append(
+        InlineKeyboardButton(
+            text="₽ Цена (СБП)",
+            callback_data=OwnerTariffCB(
+                action="edit_price_rub",
+                channel_id=channel_id,
+                tariff_id=tariff.id,
+            ).pack(),
+        )
+    )
+
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
@@ -297,24 +355,7 @@ def tariff_card_kb(
                 ).pack(),
             ),
         ],
-        [
-            InlineKeyboardButton(
-                text="⭐ Цена (Stars)",
-                callback_data=OwnerTariffCB(
-                    action="edit_price",
-                    channel_id=channel_id,
-                    tariff_id=tariff.id,
-                ).pack(),
-            ),
-            InlineKeyboardButton(
-                text="₽ Цена (СБП)",
-                callback_data=OwnerTariffCB(
-                    action="edit_price_rub",
-                    channel_id=channel_id,
-                    tariff_id=tariff.id,
-                ).pack(),
-            ),
-        ],
+        price_row,
         [
             InlineKeyboardButton(
                 text="⏸ Скрыть тариф" if tariff.is_active else "✅ Включить тариф",
@@ -380,10 +421,34 @@ def tariff_delete_confirm_kb(channel_id: int, tariff_id: int) -> InlineKeyboardM
 def channel_subscribers_kb(
     channel_id: int,
     *,
+    subscriptions: list[Subscription] | tuple[Subscription, ...] = (),
     page: int,
     total_pages: int,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
+
+    for sub in subscriptions:
+        if sub.user is not None:
+            user_short = (
+                f"@{sub.user.username}"
+                if sub.user.username
+                else f"{sub.user.full_name[:18]} ({sub.user.telegram_id})"
+            )
+        else:
+            user_short = f"Подписка #{sub.id}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🚫 Аннулировать: {user_short[:34]}",
+                    callback_data=RevokeSubCB(
+                        channel_id=channel_id,
+                        subscription_id=sub.id,
+                        confirm=False,
+                        page=page,
+                    ).pack(),
+                )
+            ]
+        )
 
     if total_pages > 1:
         nav_row: list[InlineKeyboardButton] = []
@@ -443,16 +508,49 @@ def channel_subscribers_kb(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def revoke_subscription_confirm_kb(
+    channel_id: int,
+    subscription_id: int,
+    *,
+    page: int = 1,
+) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="✅ Да, аннулировать",
+        callback_data=RevokeSubCB(
+            channel_id=channel_id,
+            subscription_id=subscription_id,
+            confirm=True,
+            page=page,
+        ),
+    )
+    builder.button(
+        text="⬅️ Назад",
+        callback_data=OwnerSubscribersCB(
+            channel_id=channel_id,
+            page=page,
+        ),
+    )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
 def grant_access_options_kb(
     channel_id: int,
     tariffs: list[Tariff],
+    *,
+    allow_stars: bool = True,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
 
     for tariff in tariffs:
         status_icon = "✅" if tariff.is_active else "⏸"
         duration = format_duration(tariff.effective_duration_minutes)
-        prices = format_tariff_prices(tariff.price_stars, tariff.price_rub)
+        prices = format_tariff_prices(
+            tariff.price_stars,
+            tariff.price_rub,
+            include_stars=allow_stars,
+        )
         rows.append(
             [
                 InlineKeyboardButton(
@@ -528,6 +626,7 @@ def subscriber_tariffs_kb(
     *,
     has_active_subscription: bool = False,
     sbp_enabled: bool = False,
+    stars_enabled: bool = True,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     if has_active_subscription:
@@ -537,7 +636,7 @@ def subscriber_tariffs_kb(
         )
     for tariff in tariffs:
         has_sbp = sbp_enabled and (tariff.price_rub or 0) > 0
-        has_stars = (tariff.price_stars or 0) > 0
+        has_stars = stars_enabled and (tariff.price_stars or 0) > 0
         if not has_sbp and not has_stars:
             continue
         duration = format_duration(tariff.effective_duration_minutes)
@@ -545,7 +644,7 @@ def subscriber_tariffs_kb(
             tariff.price_stars,
             tariff.price_rub,
             include_sbp=sbp_enabled,
-            include_stars=True,
+            include_stars=stars_enabled,
         )
         builder.button(
             text=f"💳 {tariff.name[:22]} — {prices} ({duration})",
@@ -560,9 +659,15 @@ def subscriber_tariffs_kb(
     return builder.as_markup()
 
 
-def payment_method_kb(channel_id: int, tariff: Tariff) -> InlineKeyboardMarkup:
+def payment_method_kb(
+    channel_id: int,
+    tariff: Tariff,
+    *,
+    sbp_enabled: bool = True,
+    stars_enabled: bool = True,
+) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    if (tariff.price_rub or 0) > 0:
+    if sbp_enabled and (tariff.price_rub or 0) > 0:
         builder.button(
             text=f"📱 Оплатить по СБП ({tariff.price_rub} ₽)",
             callback_data=PayMethodCB(
@@ -571,7 +676,7 @@ def payment_method_kb(channel_id: int, tariff: Tariff) -> InlineKeyboardMarkup:
                 method="sbp",
             ),
         )
-    if (tariff.price_stars or 0) > 0:
+    if stars_enabled and (tariff.price_stars or 0) > 0:
         builder.button(
             text=f"⭐ Оплатить Stars ({tariff.price_stars} XTR)",
             callback_data=PayMethodCB(
@@ -782,7 +887,13 @@ def super_admin_saas_tariffs_kb(
                 text="🎁 Выдать доступ вручную",
                 callback_data=SuperAdminCB(action="saas_grant_access").pack(),
             ),
-        ]
+        ],
+        [
+            InlineKeyboardButton(
+                text="👥 Активные владельцы / Аннулировать",
+                callback_data=SuperAdminCB(action="saas_owners", target_id=0).pack(),
+            )
+        ],
     ]
 
     for tariff in tariffs:
@@ -1114,4 +1225,99 @@ def renew_platform_access_kb(
         text=button_text,
         callback_data=MenuCB(action="platform_access"),
     )
+    return builder.as_markup()
+
+
+def super_admin_saas_owners_kb(
+    subscriptions: list[PlatformSubscription],
+    *,
+    offset: int,
+    total_count: int,
+    page_size: int = 10,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for sub in subscriptions:
+        if sub.user is not None:
+            label = (
+                f"@{sub.user.username}"
+                if sub.user.username
+                else f"{sub.user.full_name[:18]} ({sub.user.telegram_id})"
+            )
+        else:
+            label = f"User #{sub.user_id}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🚫 Аннулировать: {label[:32]}",
+                    callback_data=RevokePlatformSubCB(
+                        user_id=sub.user_id,
+                        confirm=False,
+                        offset=offset,
+                    ).pack(),
+                )
+            ]
+        )
+
+    nav_row: list[InlineKeyboardButton] = []
+    if offset > 0:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="⬅️ Пред.",
+                callback_data=SuperAdminCB(
+                    action="saas_owners",
+                    target_id=max(0, offset - page_size),
+                ).pack(),
+            )
+        )
+    if offset + page_size < total_count:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="След. ➡️",
+                callback_data=SuperAdminCB(
+                    action="saas_owners",
+                    target_id=offset + page_size,
+                ).pack(),
+            )
+        )
+    if nav_row:
+        rows.append(nav_row)
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🔍 Аннулировать по ID / @username",
+                callback_data=SuperAdminCB(action="saas_revoke_manual").pack(),
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⬅️ К тарифам бота",
+                callback_data=SuperAdminCB(action="saas_tariffs").pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def super_admin_revoke_platform_confirm_kb(
+    user_id: int,
+    *,
+    offset: int = 0,
+) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="✅ Да, аннулировать доступ",
+        callback_data=RevokePlatformSubCB(
+            user_id=user_id,
+            confirm=True,
+            offset=offset,
+        ),
+    )
+    builder.button(
+        text="⬅️ Назад",
+        callback_data=SuperAdminCB(action="saas_owners", target_id=offset),
+    )
+    builder.adjust(1)
     return builder.as_markup()
