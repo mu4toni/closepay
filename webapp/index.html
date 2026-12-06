@@ -1239,6 +1239,63 @@
       gap: 8px;
     }
 
+    .tabbar-inner--3 {
+      grid-template-columns: repeat(3, 1fr);
+    }
+
+    .admin-block {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .admin-block-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 6px;
+    }
+
+    .admin-block-title {
+      margin: 0;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+    }
+
+    .form-row-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .cron-report {
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      background: var(--surface-inset);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+
+    .cron-report-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .cron-report-row strong {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
     .tab-item {
       min-height: 50px;
       border-radius: var(--radius-md);
@@ -1610,12 +1667,32 @@
 
         <div id="cabinetContainer"></div>
       </section>
+
+      <!-- Tab 3: Super-Admin Panel (ADMIN_IDS only) -->
+      <section id="viewAdmin" class="view-panel" aria-label="Панель администратора">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">Супер-админ</div>
+            <div class="section-title-row">
+              <h1 class="section-title">Админ</h1>
+            </div>
+          </div>
+          <button type="button" id="btnRefreshAdmin" class="icon-btn" aria-label="Обновить админ-панель">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <polyline points="21 3 21 9 15 9" />
+            </svg>
+          </button>
+        </div>
+
+        <div id="adminContainer"></div>
+      </section>
     </main>
   </div>
 
   <!-- iOS Bottom Tab Bar -->
   <nav class="tabbar" aria-label="Основная навигация">
-    <div class="tabbar-inner">
+    <div id="tabbarInner" class="tabbar-inner">
       <button type="button" class="tab-item is-active" data-tab="subscriptions" aria-current="page">
         <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" />
@@ -1632,6 +1709,13 @@
           <rect x="14" y="14" width="7" height="7" rx="1.8" />
         </svg>
         <span class="tab-label">Кабинет</span>
+      </button>
+
+      <button type="button" id="tabBtnAdmin" class="tab-item" data-tab="admin" hidden>
+        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+        </svg>
+        <span class="tab-label">Админ</span>
       </button>
     </div>
   </nav>
@@ -1808,6 +1892,31 @@
         return `${new Intl.NumberFormat("ru-RU").format(Math.round(num))} ₽`;
       }
 
+      function formatStars(amount) {
+        const num = Number(amount || 0);
+        return `${new Intl.NumberFormat("ru-RU").format(Math.round(num))} ⭐`;
+      }
+
+      function formatSaasPrices(tariff) {
+        const parts = [];
+        if (Number(tariff?.price_rub) > 0) parts.push(formatRub(tariff.price_rub));
+        if (Number(tariff?.price_stars) > 0) parts.push(formatStars(tariff.price_stars));
+        return parts.length ? parts.join(" · ") : "0 ₽";
+      }
+
+      function parseGrantDurationInput(raw) {
+        if (typeof raw !== "string") return null;
+        const cleaned = raw.trim();
+        if (!cleaned) return null;
+        if (/^\d+$/.test(cleaned)) {
+          const days = Number.parseInt(cleaned, 10);
+          if (days === 0) return 0;
+          if (days >= 1 && days <= 3650) return days * MINUTES_PER_DAY;
+          return null;
+        }
+        return parseDurationInput(cleaned);
+      }
+
       function parseIsoDate(raw) {
         if (!raw) return null;
         const str = String(raw).trim();
@@ -1920,6 +2029,7 @@
         subsFilter: "all",
         botUsername: "",
         user: null,
+        isSuperAdmin: false,
         hasPlatformAccess: false,
         platformSubscription: null,
         platformTariffs: [],
@@ -1927,6 +2037,17 @@
         subscriptions: [],
         ownerChannels: [],
         publicChannels: [],
+        adminData: null,
+        adminUi: {
+          showCreateSaasForm: false,
+          submittingSaas: false,
+          saasDraft: { name: "", priceRub: "", priceStars: "", duration: "1 0 0" },
+          grantDraft: { identifier: "", duration: "30" },
+          submittingGrant: false,
+          lastGrantNotice: null,
+          runningCron: false,
+          lastCronResult: null,
+        },
         deepLinkChannelId: parseDeepLinkChannelId(),
         deepLinkHandled: false,
 
@@ -1991,6 +2112,9 @@
         userName: document.getElementById("userName"),
         viewSubscriptions: document.getElementById("viewSubscriptions"),
         viewCabinet: document.getElementById("viewCabinet"),
+        viewAdmin: document.getElementById("viewAdmin"),
+        tabbarInner: document.getElementById("tabbarInner"),
+        tabBtnAdmin: document.getElementById("tabBtnAdmin"),
         subsCountPill: document.getElementById("subsCountPill"),
         subsFilterWrap: document.getElementById("subsFilterWrap"),
         subsContainer: document.getElementById("subsContainer"),
@@ -1998,9 +2122,11 @@
         cabinetKicker: document.getElementById("cabinetKicker"),
         channelsCountPill: document.getElementById("channelsCountPill"),
         cabinetContainer: document.getElementById("cabinetContainer"),
+        adminContainer: document.getElementById("adminContainer"),
         cabinetProDot: document.getElementById("cabinetProDot"),
         btnRefreshSubs: document.getElementById("btnRefreshSubs"),
         btnRefreshCabinet: document.getElementById("btnRefreshCabinet"),
+        btnRefreshAdmin: document.getElementById("btnRefreshAdmin"),
         sheetBackdrop: document.getElementById("sheetBackdrop"),
         sheetDialog: document.getElementById("sheetDialog"),
         sheetKicker: document.getElementById("sheetKicker"),
@@ -2041,7 +2167,11 @@
           el.userAvatar.textContent = initial;
         }
 
-        if (state.hasPlatformAccess) {
+        if (state.isSuperAdmin) {
+          el.roleBadge.textContent = "ADMIN";
+          el.roleBadge.classList.add("role-badge--pro");
+          el.cabinetProDot.classList.add("is-visible");
+        } else if (state.hasPlatformAccess) {
           el.roleBadge.textContent = "PRO";
           el.roleBadge.classList.add("role-badge--pro");
           el.cabinetProDot.classList.add("is-visible");
@@ -2049,6 +2179,11 @@
           el.roleBadge.textContent = "SUBSCRIBER";
           el.roleBadge.classList.remove("role-badge--pro");
           el.cabinetProDot.classList.remove("is-visible");
+        }
+
+        if (el.tabBtnAdmin && el.tabbarInner) {
+          el.tabBtnAdmin.hidden = !state.isSuperAdmin;
+          el.tabbarInner.classList.toggle("tabbar-inner--3", state.isSuperAdmin);
         }
       }
 
@@ -3478,6 +3613,595 @@
       }
 
       /* ------------------------------------------------------------------
+         12.5. Tab 3: Super-Admin View & Actions (settings.ADMIN_IDS only)
+         ------------------------------------------------------------------ */
+
+      function renderAdminView() {
+        if (!el.adminContainer) return;
+        if (state.loading) {
+          el.adminContainer.innerHTML = renderCabinetSkeleton();
+          return;
+        }
+        if (state.error) {
+          el.adminContainer.innerHTML = `
+            <div class="empty-state">
+              <h2 class="empty-title">Ошибка загрузки</h2>
+              <p class="empty-desc">${escapeHtml(state.error)}</p>
+              <button type="button" class="btn btn--primary btn--compact" data-action="retry-bootstrap">Повторить</button>
+            </div>
+          `;
+          return;
+        }
+        if (!state.isSuperAdmin || !state.adminData) {
+          el.adminContainer.innerHTML = `
+            <div class="empty-state">
+              <h2 class="empty-title">Нет доступа</h2>
+              <p class="empty-desc">Раздел доступен только супер-администраторам платформы.</p>
+            </div>
+          `;
+          return;
+        }
+
+        const ui = state.adminUi;
+        const stats = state.adminData.stats || {};
+        const tariffs = Array.isArray(state.adminData.platform_tariffs)
+          ? state.adminData.platform_tariffs
+          : [];
+        const channels = Array.isArray(state.adminData.channels)
+          ? state.adminData.channels
+          : [];
+
+        const fmtInt = (n) => new Intl.NumberFormat("ru-RU").format(Number(n || 0));
+
+        // 1) Platform Overview (2x2 KPI grid + Cron button)
+        const cronResultHtml = ui.lastCronResult
+          ? `
+            <div class="cron-report tabular">
+              <div class="cron-report-row">
+                <span>Проверка (UTC)</span>
+                <strong>${escapeHtml(ui.lastCronResult.checked_at_utc || "только что")}</strong>
+              </div>
+              <div class="cron-report-row">
+                <span>Каналы — истекли / обработано</span>
+                <strong>${fmtInt(ui.lastCronResult.expired_found)} / ${fmtInt(ui.lastCronResult.expired_processed)}</strong>
+              </div>
+              <div class="cron-report-row">
+                <span>Напоминания (каналы / SaaS)</span>
+                <strong>${fmtInt(ui.lastCronResult.reminders_sent)} / ${fmtInt(ui.lastCronResult.platform_reminders_sent)}</strong>
+              </div>
+              <div class="cron-report-row">
+                <span>SaaS — истекли / пауза каналов</span>
+                <strong>${fmtInt(ui.lastCronResult.platform_expired_processed)} / ${fmtInt(ui.lastCronResult.platform_channels_paused)}</strong>
+              </div>
+              <div class="cron-report-row">
+                <span>Ошибок</span>
+                <strong>${fmtInt(ui.lastCronResult.errors)}</strong>
+              </div>
+            </div>
+          `
+          : "";
+
+        const block1Html = `
+          <div class="admin-block">
+            <div class="admin-block-head">
+              <h2 class="admin-block-title">Сводка платформы</h2>
+            </div>
+            <div class="kpi-grid kpi-grid--2">
+              <div class="kpi-tile">
+                <span class="kpi-label">Пользователи</span>
+                <span class="kpi-value tabular">${fmtInt(stats.total_users)}</span>
+                <span class="kpi-sub tabular">SaaS активных: ${fmtInt(stats.active_platform_subscriptions)}</span>
+              </div>
+              <div class="kpi-tile">
+                <span class="kpi-label">Каналы</span>
+                <span class="kpi-value tabular">${fmtInt(stats.active_channels)}<span style="color:var(--text-secondary);font-size:14px;">/${fmtInt(stats.total_channels)}</span></span>
+                <span class="kpi-sub">активных / всего</span>
+              </div>
+              <div class="kpi-tile">
+                <span class="kpi-label">Активные подписки</span>
+                <span class="kpi-value tabular">${fmtInt(stats.active_subscriptions)}</span>
+                <span class="kpi-sub tabular">Истёкших: ${fmtInt(stats.expired_subscriptions)}</span>
+              </div>
+              <div class="kpi-tile">
+                <span class="kpi-label">Выручка платформы</span>
+                <span class="kpi-value tabular" style="font-size:16px;">${escapeHtml(formatRub(stats.platform_revenue_rub || 0))}</span>
+                <span class="kpi-sub tabular">${escapeHtml(formatStars(stats.platform_revenue_stars || 0))} · Всего: ${escapeHtml(formatRub(stats.total_revenue_rub || 0))}</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="btn btn--primary btn--full"
+              data-action="admin-run-cron"
+              ${ui.runningCron ? "disabled" : ""}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="23 4 23 10 17 10" />
+                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+              </svg>
+              <span>${ui.runningCron ? "Проверяем подписки..." : "Запустить проверку подписок (Cron)"}</span>
+            </button>
+            ${cronResultHtml}
+          </div>
+        `;
+
+        // 2) SaaS Platform Tariffs
+        const saasParsed = parseDurationInput(ui.saasDraft.duration);
+        const saasPreviewText = saasParsed === null
+          ? "Некорректный формат. Пример: 1 10 10 или 0"
+          : `Срок: <strong>${escapeHtml(formatDuration(saasParsed))}</strong>`;
+
+        const createSaasFormHtml = ui.showCreateSaasForm
+          ? `
+            <form id="adminCreateSaasForm" class="form-card" novalidate>
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span style="font-size:14px;font-weight:600;">Новый SaaS-тариф</span>
+                <button type="button" class="preset-chip" data-action="admin-toggle-create-saas">Скрыть</button>
+              </div>
+              <div class="field">
+                <label class="field-label" for="adminSaasNameInput">Название</label>
+                <input id="adminSaasNameInput" class="input" type="text" maxlength="128" placeholder="Например: 1 месяц PRO" value="${escapeHtml(ui.saasDraft.name)}" autocomplete="off" required />
+              </div>
+              <div class="form-row-2">
+                <div class="field">
+                  <label class="field-label" for="adminSaasRubInput">Цена СБП (₽)</label>
+                  <input id="adminSaasRubInput" class="input tabular" type="number" inputmode="numeric" min="0" max="1000000" placeholder="990" value="${escapeHtml(ui.saasDraft.priceRub)}" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="adminSaasStarsInput">Цена Stars (⭐)</label>
+                  <input id="adminSaasStarsInput" class="input tabular" type="number" inputmode="numeric" min="0" max="100000" placeholder="500" value="${escapeHtml(ui.saasDraft.priceStars)}" />
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" for="adminSaasDurInput">Срок (00м 00д 00м или 0)</label>
+                <div class="preset-row">
+                  ${[
+                    { label: "7 дн.", val: "0 7 0" },
+                    { label: "30 дн.", val: "1 0 0" },
+                    { label: "90 дн.", val: "3 0 0" },
+                    { label: "Навсегда", val: "0" },
+                  ].map((p) => `
+                    <button type="button" class="preset-chip ${ui.saasDraft.duration.trim() === p.val ? "is-active" : ""}" data-action="admin-saas-preset" data-val="${p.val}">
+                      ${p.label}
+                    </button>
+                  `).join("")}
+                </div>
+                <input id="adminSaasDurInput" class="input tabular" type="text" placeholder="1 10 10 или 0" value="${escapeHtml(ui.saasDraft.duration)}" autocomplete="off" required />
+                <div id="adminSaasDurPreview" class="field-hint">${saasPreviewText}</div>
+              </div>
+              <button type="submit" class="btn btn--primary btn--full" ${ui.submittingSaas ? "disabled" : ""}>
+                ${ui.submittingSaas ? "Создаём..." : "Создать тариф"}
+              </button>
+            </form>
+          `
+          : "";
+
+        const saasListHtml = tariffs.length === 0
+          ? `
+            <div class="empty-state" style="padding:22px 16px;">
+              <h3 class="empty-title">SaaS-тарифы не созданы</h3>
+              <p class="empty-desc">Добавьте тарифы доступа к боту для владельцев каналов.</p>
+            </div>
+          `
+          : `
+            <div class="list-stack">
+              ${tariffs.map((t) => {
+                const dur = formatDuration(resolveTariffMinutes(t));
+                const priceStr = formatSaasPrices(t);
+                return `
+                  <div class="item-row">
+                    <div class="item-row-info">
+                      <div class="item-row-title">${escapeHtml(t.name)}</div>
+                      <div class="item-row-sub tabular">
+                        <strong style="color:var(--text-primary);">${escapeHtml(priceStr)}</strong>
+                        <span>·</span>
+                        <span>${escapeHtml(dur)}</span>
+                        <span>·</span>
+                        <span>${t.is_active ? "Вкл" : "Выкл"}</span>
+                      </div>
+                    </div>
+                    <div class="switch-wrap" style="gap:8px;">
+                      <button
+                        type="button"
+                        class="icon-btn"
+                        style="width:36px;height:36px;"
+                        aria-label="Удалить тариф ${escapeHtml(t.name)}"
+                        data-action="admin-delete-saas"
+                        data-tariff-id="${t.id}"
+                        data-tariff-name="${escapeHtml(t.name)}"
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <polyline points="3 6 5 6 21 6" />
+                          <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                          <path d="M10 11v6" />
+                          <path d="M14 11v6" />
+                          <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        class="switch"
+                        role="switch"
+                        aria-checked="${String(Boolean(t.is_active))}"
+                        aria-label="Переключить SaaS-тариф ${escapeHtml(t.name)}"
+                        data-action="admin-toggle-saas"
+                        data-tariff-id="${t.id}"
+                      ></button>
+                    </div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          `;
+
+        const block2Html = `
+          <div class="admin-block">
+            <div class="admin-block-head">
+              <h2 class="admin-block-title">Тарифы бота (SaaS)</h2>
+              <button type="button" class="btn btn--secondary btn--compact" data-action="admin-toggle-create-saas">
+                ${ui.showCreateSaasForm ? "Закрыть" : "+ Создать тариф"}
+              </button>
+            </div>
+            ${createSaasFormHtml}
+            ${saasListHtml}
+          </div>
+        `;
+
+        // 3) Manual Platform Access Grant
+        const grantParsed = parseGrantDurationInput(ui.grantDraft.duration);
+        const grantPreviewText = grantParsed === null
+          ? "Введите дни (например, 30), «1 0 0» или «0» (навсегда)"
+          : `Выдастся: <strong>${escapeHtml(formatDuration(grantParsed))}</strong>`;
+
+        const block3Html = `
+          <div class="admin-block">
+            <div class="admin-block-head">
+              <h2 class="admin-block-title">Выдать доступ вручную</h2>
+            </div>
+            <form id="adminGrantAccessForm" class="form-card" novalidate>
+              <div class="field">
+                <label class="field-label" for="adminGrantIdInput">@username или Telegram ID</label>
+                <input id="adminGrantIdInput" class="input" type="text" maxlength="64" placeholder="@username или 123456789" value="${escapeHtml(ui.grantDraft.identifier)}" autocomplete="off" required />
+              </div>
+              <div class="field">
+                <label class="field-label" for="adminGrantDurInput">Срок (дней, «ММ ДД МИН» или 0)</label>
+                <div class="preset-row">
+                  ${[
+                    { label: "7 дн.", val: "7" },
+                    { label: "30 дн.", val: "30" },
+                    { label: "90 дн.", val: "90" },
+                    { label: "Навсегда", val: "0" },
+                  ].map((p) => `
+                    <button type="button" class="preset-chip ${ui.grantDraft.duration.trim() === p.val ? "is-active" : ""}" data-action="admin-grant-preset" data-val="${p.val}">
+                      ${p.label}
+                    </button>
+                  `).join("")}
+                </div>
+                <input id="adminGrantDurInput" class="input tabular" type="text" placeholder="30 или 1 0 0 или 0" value="${escapeHtml(ui.grantDraft.duration)}" autocomplete="off" required />
+                <div id="adminGrantDurPreview" class="field-hint">${grantPreviewText}</div>
+              </div>
+              ${ui.lastGrantNotice ? `<div class="notice-bar"><span>${escapeHtml(ui.lastGrantNotice)}</span></div>` : ""}
+              <button type="submit" class="btn btn--primary btn--full" ${ui.submittingGrant ? "disabled" : ""}>
+                ${ui.submittingGrant ? "Выдаём доступ..." : "Выдать доступ"}
+              </button>
+            </form>
+          </div>
+        `;
+
+        // 4) All Platform Channels
+        const channelsListHtml = channels.length === 0
+          ? `
+            <div class="empty-state" style="padding:22px 16px;">
+              <h3 class="empty-title">Каналов пока нет</h3>
+              <p class="empty-desc">Подключённые владельцами каналы появятся в этом списке.</p>
+            </div>
+          `
+          : `
+            <div class="list-stack">
+              ${channels.map((ch) => {
+                const ownerLabel = ch.owner_username
+                  ? `@${ch.owner_username}`
+                  : (ch.owner_full_name || `ID ${ch.owner_telegram_id || ch.owner_id}`);
+                const statusBadge = ch.is_active
+                  ? `<span class="status-pill"><span class="status-dot"></span>Активен</span>`
+                  : `<span class="status-pill status-pill--muted"><span class="status-dot status-dot--off"></span>Пауза</span>`;
+                return `
+                  <div class="item-row">
+                    <div class="item-row-info">
+                      <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+                        ${statusBadge}
+                        <span class="meta-tag tabular" style="padding:2px 7px;font-size:11px;">#${ch.id}</span>
+                      </div>
+                      <div class="item-row-title">${escapeHtml(ch.title)}</div>
+                      <div class="item-row-sub tabular">
+                        <span>${escapeHtml(ownerLabel)}</span>
+                        <span>·</span>
+                        <span>Подписчиков: <strong style="color:var(--text-primary);">${fmtInt(ch.active_subscribers)}</strong></span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn--compact ${ch.is_active ? "btn--secondary" : "btn--primary"}"
+                      data-action="admin-toggle-channel"
+                      data-channel-id="${ch.id}"
+                    >
+                      ${ch.is_active ? "Пауза" : "Включить"}
+                    </button>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          `;
+
+        const block4Html = `
+          <div class="admin-block">
+            <div class="admin-block-head">
+              <h2 class="admin-block-title">Все каналы платформы</h2>
+              <span class="meta-tag tabular">${channels.length}</span>
+            </div>
+            ${channelsListHtml}
+          </div>
+        `;
+
+        el.adminContainer.innerHTML = `
+          <div class="list-stack" style="gap:18px;">
+            ${block1Html}
+            ${block2Html}
+            ${block3Html}
+            ${block4Html}
+          </div>
+        `;
+      }
+
+      async function handleAdminRunCron() {
+        const ui = state.adminUi;
+        if (ui.runningCron) return;
+        ui.runningCron = true;
+        haptic.impact("medium");
+        renderAdminView();
+
+        try {
+          const res = await apiRequest("/api/webapp/admin/run-cron", { method: "POST" });
+          ui.lastCronResult = res;
+          ui.runningCron = false;
+          haptic.notify("success");
+          renderAdminView();
+          showToast("Проверка подписок завершена");
+          loadBootstrap({ silent: true });
+        } catch (err) {
+          ui.runningCron = false;
+          haptic.notify("error");
+          renderAdminView();
+          showToast(err.message || "Ошибка запуска Cron", true);
+        }
+      }
+
+      async function handleAdminCreateSaasSubmit(event) {
+        event.preventDefault();
+        const ui = state.adminUi;
+        if (ui.submittingSaas) return;
+
+        const nameEl = document.getElementById("adminSaasNameInput");
+        const rubEl = document.getElementById("adminSaasRubInput");
+        const starsEl = document.getElementById("adminSaasStarsInput");
+        const durEl = document.getElementById("adminSaasDurInput");
+
+        const name = (nameEl?.value || "").trim();
+        const rawRub = (rubEl?.value || "").trim();
+        const rawStars = (starsEl?.value || "").trim();
+        const durationRaw = (durEl?.value || "").trim();
+
+        const priceRub = rawRub ? Number.parseInt(rawRub, 10) : 0;
+        const priceStars = rawStars ? Number.parseInt(rawStars, 10) : 0;
+        const durationMinutes = parseDurationInput(durationRaw);
+
+        ui.saasDraft = { name, priceRub: rawRub, priceStars: rawStars, duration: durationRaw };
+
+        if (!name || name.length > 128) {
+          haptic.notify("warning");
+          showToast("Введите название тарифа (1–128 символов)", true);
+          nameEl?.focus();
+          return;
+        }
+        if (Number.isNaN(priceRub) || priceRub < 0 || priceRub > 1000000) {
+          haptic.notify("warning");
+          showToast("Некорректная цена в рублях", true);
+          rubEl?.focus();
+          return;
+        }
+        if (Number.isNaN(priceStars) || priceStars < 0 || priceStars > 100000) {
+          haptic.notify("warning");
+          showToast("Некорректная цена в Stars", true);
+          starsEl?.focus();
+          return;
+        }
+        if (priceRub <= 0 && priceStars <= 0) {
+          haptic.notify("warning");
+          showToast("Укажите цену в ₽ или в ⭐ Stars больше 0", true);
+          rubEl?.focus();
+          return;
+        }
+        if (durationMinutes === null) {
+          haptic.notify("warning");
+          showToast("Некорректный срок. Пример: 1 10 10 или 0", true);
+          durEl?.focus();
+          return;
+        }
+
+        ui.submittingSaas = true;
+        renderAdminView();
+        haptic.impact("medium");
+
+        try {
+          const res = await apiRequest("/api/webapp/admin/platform-tariffs", {
+            method: "POST",
+            body: {
+              name,
+              price_rub: priceRub > 0 ? priceRub : null,
+              price_stars: priceStars > 0 ? priceStars : null,
+              duration_input: durationRaw,
+              duration_minutes: durationMinutes,
+            },
+          });
+          if (state.adminData && res?.tariff) {
+            state.adminData.platform_tariffs.push(res.tariff);
+          }
+          ui.submittingSaas = false;
+          ui.showCreateSaasForm = false;
+          ui.saasDraft = { name: "", priceRub: "", priceStars: "", duration: "1 0 0" };
+          haptic.notify("success");
+          renderAdminView();
+          showToast("SaaS-тариф создан");
+        } catch (err) {
+          ui.submittingSaas = false;
+          haptic.notify("error");
+          renderAdminView();
+          showToast(err.message || "Не удалось создать тариф", true);
+        }
+      }
+
+      async function handleAdminToggleSaas(tariffId, switchEl) {
+        const list = state.adminData?.platform_tariffs || [];
+        const tariff = list.find((t) => t.id === tariffId);
+        if (!tariff) return;
+
+        haptic.selection();
+        if (switchEl) switchEl.disabled = true;
+        const prev = Boolean(tariff.is_active);
+        tariff.is_active = !prev;
+        if (switchEl) switchEl.setAttribute("aria-checked", String(tariff.is_active));
+
+        try {
+          const res = await apiRequest(`/api/webapp/admin/platform-tariffs/${tariffId}`, {
+            method: "PATCH",
+            body: { is_active: tariff.is_active },
+          });
+          if (res?.tariff) {
+            Object.assign(tariff, res.tariff);
+          }
+          renderAdminView();
+          showToast(tariff.is_active ? "Тариф включён" : "Тариф выключен");
+        } catch (err) {
+          tariff.is_active = prev;
+          haptic.notify("error");
+          renderAdminView();
+          showToast(err.message || "Не удалось обновить тариф", true);
+        }
+      }
+
+      async function handleAdminDeleteSaas(tariffId, tariffName, btnEl) {
+        haptic.impact("medium");
+        const confirmed = await askConfirm(`Удалить SaaS-тариф «${tariffName}»?`);
+        if (!confirmed) return;
+
+        if (btnEl) btnEl.disabled = true;
+        try {
+          await apiRequest(`/api/webapp/admin/platform-tariffs/${tariffId}`, {
+            method: "DELETE",
+          });
+          if (state.adminData) {
+            state.adminData.platform_tariffs = state.adminData.platform_tariffs.filter(
+              (t) => t.id !== tariffId
+            );
+          }
+          haptic.notify("success");
+          renderAdminView();
+          showToast("SaaS-тариф удалён");
+        } catch (err) {
+          haptic.notify("error");
+          if (btnEl) btnEl.disabled = false;
+          showToast(err.message || "Не удалось удалить тариф", true);
+        }
+      }
+
+      async function handleAdminGrantAccessSubmit(event) {
+        event.preventDefault();
+        const ui = state.adminUi;
+        if (ui.submittingGrant) return;
+
+        const idEl = document.getElementById("adminGrantIdInput");
+        const durEl = document.getElementById("adminGrantDurInput");
+        const identifier = (idEl?.value || "").trim();
+        const durationRaw = (durEl?.value || "").trim();
+        const parsedMinutes = parseGrantDurationInput(durationRaw);
+
+        ui.grantDraft = { identifier, duration: durationRaw };
+
+        if (!identifier) {
+          haptic.notify("warning");
+          showToast("Введите @username или Telegram ID", true);
+          idEl?.focus();
+          return;
+        }
+        if (parsedMinutes === null) {
+          haptic.notify("warning");
+          showToast("Укажите срок: дни (30), «1 0 0» или 0", true);
+          durEl?.focus();
+          return;
+        }
+
+        ui.submittingGrant = true;
+        ui.lastGrantNotice = null;
+        renderAdminView();
+        haptic.impact("medium");
+
+        try {
+          const res = await apiRequest("/api/webapp/admin/grant-access", {
+            method: "POST",
+            body: {
+              identifier,
+              duration_input: durationRaw,
+            },
+          });
+          const targetLabel = res?.user?.username
+            ? `@${res.user.username}`
+            : (res?.user?.full_name || identifier);
+          const expStr = res?.expires_at ? `до ${formatDateTime(res.expires_at)}` : "навсегда";
+          ui.lastGrantNotice = `Доступ выдан: ${targetLabel} (${expStr})`;
+          ui.grantDraft = { identifier: "", duration: "30" };
+          ui.submittingGrant = false;
+          haptic.notify("success");
+          renderAdminView();
+          showToast("Доступ владельца выдан");
+          loadBootstrap({ silent: true });
+        } catch (err) {
+          ui.submittingGrant = false;
+          haptic.notify("error");
+          renderAdminView();
+          showToast(err.message || "Не удалось выдать доступ", true);
+        }
+      }
+
+      async function handleAdminToggleChannel(channelId, btnEl) {
+        const list = state.adminData?.channels || [];
+        const ch = list.find((c) => c.id === channelId);
+        if (!ch) return;
+
+        haptic.impact("light");
+        if (btnEl) btnEl.disabled = true;
+
+        try {
+          const res = await apiRequest(`/api/webapp/admin/channels/${channelId}/toggle`, {
+            method: "POST",
+          });
+          ch.is_active = Boolean(res.is_active);
+          // Sync with ownerChannels if admin also owns this channel
+          const ownCh = state.ownerChannels.find((c) => c.id === channelId);
+          if (ownCh) ownCh.is_active = ch.is_active;
+          if (state.adminData?.stats) {
+            state.adminData.stats.active_channels = list.filter((c) => c.is_active).length;
+          }
+          haptic.notify("success");
+          renderAdminView();
+          renderCabinetView();
+          showToast(ch.is_active ? "Канал включён" : "Канал на паузе");
+        } catch (err) {
+          haptic.notify("error");
+          if (btnEl) btnEl.disabled = false;
+          showToast(err.message || "Не удалось изменить статус канала", true);
+        }
+      }
+
+      /* ------------------------------------------------------------------
          13. Bootstrap & Live Countdown Tick
          ------------------------------------------------------------------ */
 
@@ -3487,15 +4211,18 @@
           state.error = null;
           renderSubscriptionsView();
           renderCabinetView();
+          renderAdminView();
         } else {
           el.btnRefreshSubs.classList.add("is-spinning");
           el.btnRefreshCabinet.classList.add("is-spinning");
+          el.btnRefreshAdmin?.classList.add("is-spinning");
         }
 
         try {
           const data = await apiRequest("/api/webapp/bootstrap");
           state.botUsername = data.bot_username || "";
           state.user = data.user || null;
+          state.isSuperAdmin = Boolean(data.is_super_admin);
           state.hasPlatformAccess = Boolean(data.has_platform_access);
           state.platformSubscription = data.platform_subscription || null;
           state.platformTariffs = Array.isArray(data.platform_tariffs) ? data.platform_tariffs : [];
@@ -3504,12 +4231,18 @@
             ? data.channels
             : (Array.isArray(data.owner_channels) ? data.owner_channels : []);
           state.publicChannels = Array.isArray(data.public_channels) ? data.public_channels : [];
+          state.adminData = state.isSuperAdmin ? (data.admin_data || null) : null;
           state.loading = false;
           state.error = null;
+
+          if (!state.isSuperAdmin && state.activeTab === "admin") {
+            switchTab("subscriptions");
+          }
 
           renderHeaderUser();
           renderSubscriptionsView();
           renderCabinetView();
+          renderAdminView();
 
           // Handle deep-link ?tgWebAppStartParam=ch_<id> once on initial launch
           if (state.deepLinkChannelId && !state.deepLinkHandled) {
@@ -3523,12 +4256,14 @@
             renderHeaderUser();
             renderSubscriptionsView();
             renderCabinetView();
+            renderAdminView();
           } else {
             showToast(err.message || "Не удалось обновить данные", true);
           }
         } finally {
           el.btnRefreshSubs.classList.remove("is-spinning");
           el.btnRefreshCabinet.classList.remove("is-spinning");
+          el.btnRefreshAdmin?.classList.remove("is-spinning");
         }
       }
 
@@ -3552,12 +4287,14 @@
          ------------------------------------------------------------------ */
 
       function switchTab(tabName) {
+        if (tabName === "admin" && !state.isSuperAdmin) return;
         if (state.activeTab === tabName) return;
         haptic.selection();
         state.activeTab = tabName;
 
         el.viewSubscriptions.classList.toggle("is-active", tabName === "subscriptions");
         el.viewCabinet.classList.toggle("is-active", tabName === "cabinet");
+        el.viewAdmin?.classList.toggle("is-active", tabName === "admin");
 
         document.querySelectorAll(".tab-item").forEach((btn) => {
           const isCur = btn.dataset.tab === tabName;
@@ -3590,6 +4327,11 @@
       });
 
       el.btnRefreshCabinet.addEventListener("click", () => {
+        haptic.impact("light");
+        loadBootstrap({ silent: !state.error });
+      });
+
+      el.btnRefreshAdmin?.addEventListener("click", () => {
         haptic.impact("light");
         loadBootstrap({ silent: !state.error });
       });
@@ -3820,19 +4562,139 @@
             }
             break;
           }
+
+          case "admin-run-cron":
+            handleAdminRunCron();
+            break;
+
+          case "admin-toggle-create-saas":
+            haptic.impact("light");
+            state.adminUi.showCreateSaasForm = !state.adminUi.showCreateSaasForm;
+            renderAdminView();
+            break;
+
+          case "admin-saas-preset": {
+            const val = target.dataset.val ?? "";
+            haptic.selection();
+            state.adminUi.saasDraft.duration = val;
+            const input = document.getElementById("adminSaasDurInput");
+            if (input) input.value = val;
+            const preview = document.getElementById("adminSaasDurPreview");
+            const parsed = parseDurationInput(val);
+            if (preview) {
+              preview.innerHTML = parsed === null
+                ? "Некорректный формат. Пример: 1 10 10 или 0"
+                : `Срок: <strong>${escapeHtml(formatDuration(parsed))}</strong>`;
+            }
+            document.querySelectorAll("[data-action='admin-saas-preset']").forEach((chip) => {
+              chip.classList.toggle("is-active", chip.dataset.val === val);
+            });
+            break;
+          }
+
+          case "admin-toggle-saas": {
+            const tId = Number.parseInt(target.dataset.tariffId, 10);
+            if (Number.isInteger(tId)) handleAdminToggleSaas(tId, target);
+            break;
+          }
+
+          case "admin-delete-saas": {
+            const tId = Number.parseInt(target.dataset.tariffId, 10);
+            const tName = target.dataset.tariffName || `#${tId}`;
+            if (Number.isInteger(tId)) handleAdminDeleteSaas(tId, tName, target);
+            break;
+          }
+
+          case "admin-grant-preset": {
+            const val = target.dataset.val ?? "";
+            haptic.selection();
+            state.adminUi.grantDraft.duration = val;
+            const input = document.getElementById("adminGrantDurInput");
+            if (input) input.value = val;
+            const preview = document.getElementById("adminGrantDurPreview");
+            const parsed = parseGrantDurationInput(val);
+            if (preview) {
+              preview.innerHTML = parsed === null
+                ? "Введите дни (например, 30), «1 0 0» или «0» (навсегда)"
+                : `Выдастся: <strong>${escapeHtml(formatDuration(parsed))}</strong>`;
+            }
+            document.querySelectorAll("[data-action='admin-grant-preset']").forEach((chip) => {
+              chip.classList.toggle("is-active", chip.dataset.val === val);
+            });
+            break;
+          }
+
+          case "admin-toggle-channel": {
+            const chId = Number.parseInt(target.dataset.channelId, 10);
+            if (Number.isInteger(chId)) handleAdminToggleChannel(chId, target);
+            break;
+          }
         }
       });
 
       // Delegated form submit & live duration preview input
       document.addEventListener("submit", (event) => {
-        if (event.target && event.target.id === "createTariffForm") {
+        if (!event.target) return;
+        if (event.target.id === "createTariffForm") {
           handleCreateTariffSubmit(event);
+        } else if (event.target.id === "adminCreateSaasForm") {
+          handleAdminCreateSaasSubmit(event);
+        } else if (event.target.id === "adminGrantAccessForm") {
+          handleAdminGrantAccessSubmit(event);
         }
       });
 
       document.addEventListener("input", (event) => {
         const t = event.target;
-        if (!t || !state.sheet.data?.formDraft) return;
+        if (!t) return;
+
+        // Admin forms live draft + preview
+        if (t.id === "adminSaasNameInput") {
+          state.adminUi.saasDraft.name = t.value;
+          return;
+        }
+        if (t.id === "adminSaasRubInput") {
+          state.adminUi.saasDraft.priceRub = t.value;
+          return;
+        }
+        if (t.id === "adminSaasStarsInput") {
+          state.adminUi.saasDraft.priceStars = t.value;
+          return;
+        }
+        if (t.id === "adminSaasDurInput") {
+          state.adminUi.saasDraft.duration = t.value;
+          const preview = document.getElementById("adminSaasDurPreview");
+          const parsed = parseDurationInput(t.value);
+          if (preview) {
+            preview.innerHTML = parsed === null
+              ? "Некорректный формат. Пример: 1 10 10 или 0"
+              : `Срок: <strong>${escapeHtml(formatDuration(parsed))}</strong>`;
+          }
+          document.querySelectorAll("[data-action='admin-saas-preset']").forEach((chip) => {
+            chip.classList.toggle("is-active", chip.dataset.val === t.value.trim());
+          });
+          return;
+        }
+        if (t.id === "adminGrantIdInput") {
+          state.adminUi.grantDraft.identifier = t.value;
+          return;
+        }
+        if (t.id === "adminGrantDurInput") {
+          state.adminUi.grantDraft.duration = t.value;
+          const preview = document.getElementById("adminGrantDurPreview");
+          const parsed = parseGrantDurationInput(t.value);
+          if (preview) {
+            preview.innerHTML = parsed === null
+              ? "Введите дни (например, 30), «1 0 0» или «0» (навсегда)"
+              : `Выдастся: <strong>${escapeHtml(formatDuration(parsed))}</strong>`;
+          }
+          document.querySelectorAll("[data-action='admin-grant-preset']").forEach((chip) => {
+            chip.classList.toggle("is-active", chip.dataset.val === t.value.trim());
+          });
+          return;
+        }
+
+        if (!state.sheet.data?.formDraft) return;
         if (t.id === "tariffNameInput") {
           state.sheet.data.formDraft.name = t.value;
         } else if (t.id === "tariffPriceInput") {

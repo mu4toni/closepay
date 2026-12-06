@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -29,10 +30,12 @@ from bot.services import (
     YooKassaClient,
     build_channel_yookassa_client,
     build_platform_yookassa_client,
+    check_subscriptions,
     fulfill_paid_subscription,
     kick_user_from_channel,
 )
 from bot.utils import (
+    MINUTES_PER_DAY,
     CryptoError,
     build_channel_deeplink,
     escape_html,
@@ -51,6 +54,8 @@ _MIN_RUB_PRICE = 1
 _MAX_RUB_PRICE = 1_000_000
 _MIN_STARS_PRICE = 1
 _MAX_STARS_PRICE = 100_000
+_MAX_GRANT_DAYS = 3650
+_USERNAME_RE = re.compile(r"^@?([A-Za-z][A-Za-z0-9_]{3,31})$")
 
 
 # ---------------------------------------------------------------------------
@@ -68,6 +73,32 @@ class CreateTariffRequest(BaseModel):
     price_stars: int | None = Field(default=None, ge=0, le=_MAX_STARS_PRICE)
     duration_input: str | None = Field(default=None, max_length=64)
     duration_minutes: int | None = Field(default=None, ge=0, le=5_788_800)
+
+
+class CreatePlatformTariffRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=500)
+    price_rub: int | None = Field(default=None, ge=0, le=_MAX_RUB_PRICE)
+    price_stars: int | None = Field(default=None, ge=0, le=_MAX_STARS_PRICE)
+    duration_input: str | None = Field(default=None, max_length=64)
+    duration_minutes: int | None = Field(default=None, ge=0, le=5_788_800)
+    sort_order: int = Field(default=0, ge=-1000, le=1000)
+
+
+class UpdatePlatformTariffRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=500)
+    price_rub: int | None = Field(default=None, ge=0, le=_MAX_RUB_PRICE)
+    price_stars: int | None = Field(default=None, ge=0, le=_MAX_STARS_PRICE)
+    duration_input: str | None = Field(default=None, max_length=64)
+    duration_minutes: int | None = Field(default=None, ge=0, le=5_788_800)
+    is_active: bool | None = None
+    sort_order: int | None = Field(default=None, ge=-1000, le=1000)
+
+
+class GrantPlatformAccessRequest(BaseModel):
+    identifier: str = Field(..., min_length=1, max_length=64)
+    duration_input: str = Field(..., min_length=1, max_length=64)
 
 
 # ---------------------------------------------------------------------------
@@ -143,6 +174,74 @@ async def _resolve_sbp_return_url(runtime: BotRuntime) -> str:
     if bot_username:
         return f"https://t.me/{bot_username}"
     return runtime.settings.webapp_url
+
+
+async def require_super_admin(
+    user: User = Depends(get_webapp_user),
+) -> User:
+    """FastAPI dependency permitting only root super-admins listed in settings.ADMIN_IDS."""
+    runtime = get_runtime()
+    if user.telegram_id not in runtime.settings.ADMIN_IDS:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Доступ разрешён только супер-администраторам платформы.",
+        )
+    return user
+
+
+def _parse_grant_duration_input(raw: str) -> int | None:
+    """Parse flexible duration for manual platform access grant.
+
+    Accepts ``'0'`` (lifetime), a single positive integer number of days
+    (e.g. ``'30'`` -> 30 days), or the 3-part ``'MM DD MIN'`` syntax.
+    """
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned.isdigit():
+        days = int(cleaned)
+        if days == 0:
+            return 0
+        if 1 <= days <= _MAX_GRANT_DAYS:
+            return days * MINUTES_PER_DAY
+        return None
+    return parse_duration_input(cleaned)
+
+
+async def _build_admin_data(session: AsyncSession) -> dict[str, Any]:
+    """Assemble super-admin dashboard payload: platform stats, all SaaS tariffs, all channels."""
+    stats = await db.get_platform_stats(session)
+    all_platform_tariffs = await db.get_platform_tariffs(session, active_only=False)
+    all_channels = await db.get_all_channels(session, limit=200, offset=0)
+
+    channels_payload: list[dict[str, Any]] = []
+    for ch in all_channels:
+        active_subs = await db.count_active_subscribers(session, ch.id)
+        channels_payload.append(
+            {
+                "id": ch.id,
+                "tg_channel_id": ch.tg_channel_id,
+                "title": ch.title,
+                "is_active": ch.is_active,
+                "is_public": ch.is_public,
+                "has_yookassa": ch.has_yookassa,
+                "owner_id": ch.owner_id,
+                "owner_telegram_id": ch.owner.telegram_id if ch.owner is not None else None,
+                "owner_username": ch.owner.username if ch.owner is not None else None,
+                "owner_full_name": (
+                    ch.owner.full_name if ch.owner is not None else f"User #{ch.owner_id}"
+                ),
+                "active_subscribers": active_subs,
+            }
+        )
+
+    return {
+        "stats": stats,
+        "platform_tariffs": [
+            _serialize_platform_tariff(t) for t in all_platform_tariffs
+        ],
+        "channels": channels_payload,
+    }
 
 
 async def _require_owner_channel(
@@ -355,6 +454,8 @@ async def webapp_bootstrap(
             _serialize_platform_tariff(t) for t in platform_tariffs
         ]
 
+    admin_data = await _build_admin_data(session) if is_super_admin else None
+
     return {
         "bot_username": bot_username,
         "user": {
@@ -375,6 +476,7 @@ async def webapp_bootstrap(
         "public_channels": public_channels_payload,
         "channels": owner_channels_payload,
         "owner_channels": owner_channels_payload,
+        "admin_data": admin_data,
     }
 
 
@@ -1157,4 +1259,320 @@ async def webapp_owner_delete_tariff(
     return {
         "ok": True,
         "deleted_tariff_id": tariff_id,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. Super-Admin Endpoints (settings.ADMIN_IDS only)
+# ---------------------------------------------------------------------------
+
+
+@router.post("/api/webapp/admin/platform-tariffs")
+async def webapp_admin_create_platform_tariff(
+    payload: CreatePlatformTariffRequest,
+    _admin: User = Depends(require_super_admin),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Create a platform SaaS tariff (supports RUB, Stars, and 'MM DD MIN' / '0' duration)."""
+    name = payload.name.strip()
+    if not name or len(name) > 128:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Название тарифа должно содержать от 1 до 128 символов.",
+        )
+
+    duration_minutes: int | None = None
+    if payload.duration_input is not None and payload.duration_input.strip():
+        duration_minutes = parse_duration_input(payload.duration_input)
+        if duration_minutes is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Некорректный формат срока. Используйте «ММ ДД МИН» (например, «1 10 10») или «0».",
+            )
+    elif payload.duration_minutes is not None:
+        duration_minutes = payload.duration_minutes
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Укажите срок действия тарифа.",
+        )
+
+    effective_rub = (
+        payload.price_rub
+        if payload.price_rub is not None and _MIN_RUB_PRICE <= payload.price_rub <= _MAX_RUB_PRICE
+        else None
+    )
+    effective_stars = (
+        payload.price_stars
+        if payload.price_stars is not None and _MIN_STARS_PRICE <= payload.price_stars <= _MAX_STARS_PRICE
+        else None
+    )
+    if effective_rub is None and effective_stars is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Укажите хотя бы одну цену больше 0 (в ₽ или в ⭐ Stars).",
+        )
+
+    description = payload.description.strip() if isinstance(payload.description, str) else None
+    tariff = await db.create_platform_tariff(
+        session,
+        name=name,
+        description=description or None,
+        price_rub=effective_rub,
+        price_stars=effective_stars,
+        duration_minutes=duration_minutes,
+        sort_order=payload.sort_order,
+    )
+    return {
+        "ok": True,
+        "tariff": _serialize_platform_tariff(tariff),
+    }
+
+
+@router.patch("/api/webapp/admin/platform-tariffs/{tariff_id}")
+async def webapp_admin_update_platform_tariff(
+    tariff_id: int,
+    payload: UpdatePlatformTariffRequest | None = None,
+    _admin: User = Depends(require_super_admin),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Update fields of a platform SaaS tariff or toggle its active state."""
+    tariff = await db.get_platform_tariff_by_id(session, tariff_id)
+    if tariff is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="SaaS-тариф не найден.",
+        )
+
+    if payload is None or not payload.model_fields_set:
+        updated = await db.update_platform_tariff(
+            session,
+            tariff,
+            is_active=not tariff.is_active,
+        )
+        return {
+            "ok": True,
+            "tariff": _serialize_platform_tariff(updated),
+        }
+
+    fields = payload.model_fields_set
+    new_name: str | None = None
+    if "name" in fields and payload.name is not None:
+        cleaned_name = payload.name.strip()
+        if not cleaned_name:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Название тарифа не может быть пустым.",
+            )
+        new_name = cleaned_name
+
+    new_duration_minutes: int | None = None
+    if "duration_input" in fields and payload.duration_input is not None and payload.duration_input.strip():
+        parsed_duration = parse_duration_input(payload.duration_input)
+        if parsed_duration is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Некорректный формат срока. Используйте «ММ ДД МИН» или «0».",
+            )
+        new_duration_minutes = parsed_duration
+    elif "duration_minutes" in fields and payload.duration_minutes is not None:
+        new_duration_minutes = payload.duration_minutes
+
+    next_rub = (
+        (payload.price_rub if payload.price_rub and payload.price_rub > 0 else None)
+        if "price_rub" in fields
+        else tariff.price_rub
+    )
+    next_stars = (
+        (payload.price_stars if payload.price_stars and payload.price_stars > 0 else None)
+        if "price_stars" in fields
+        else tariff.price_stars
+    )
+    if (next_rub or 0) <= 0 and (next_stars or 0) <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Хотя бы одна цена (в ₽ или в ⭐ Stars) должна быть больше 0.",
+        )
+
+    set_desc = "description" in fields
+    new_desc = (
+        payload.description.strip() or None
+        if set_desc and isinstance(payload.description, str)
+        else None
+    )
+
+    updated = await db.update_platform_tariff(
+        session,
+        tariff,
+        name=new_name,
+        description=new_desc,
+        set_description=set_desc,
+        price_rub=payload.price_rub if "price_rub" in fields and payload.price_rub is not None else None,
+        price_stars=payload.price_stars if "price_stars" in fields and payload.price_stars is not None else None,
+        duration_minutes=new_duration_minutes,
+        is_active=payload.is_active if "is_active" in fields else None,
+        sort_order=payload.sort_order if "sort_order" in fields else None,
+    )
+    return {
+        "ok": True,
+        "tariff": _serialize_platform_tariff(updated),
+    }
+
+
+@router.delete("/api/webapp/admin/platform-tariffs/{tariff_id}")
+async def webapp_admin_delete_platform_tariff(
+    tariff_id: int,
+    _admin: User = Depends(require_super_admin),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Delete a platform SaaS tariff."""
+    tariff = await db.get_platform_tariff_by_id(session, tariff_id)
+    if tariff is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="SaaS-тариф не найден.",
+        )
+
+    deleted = await db.delete_platform_tariff(session, tariff)
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Не удалось удалить тариф — отключите его вместо удаления.",
+        )
+    return {
+        "ok": True,
+        "deleted_tariff_id": tariff_id,
+    }
+
+
+@router.post("/api/webapp/admin/grant-access")
+async def webapp_admin_grant_platform_access(
+    payload: GrantPlatformAccessRequest,
+    _admin: User = Depends(require_super_admin),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Manually grant or extend a user's PlatformSubscription by @username or Telegram ID."""
+    runtime = get_runtime()
+    raw_identifier = payload.identifier.strip()
+    duration_minutes = _parse_grant_duration_input(payload.duration_input)
+    if duration_minutes is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Некорректный срок. Укажите число дней (например, «30»), формат «ММ ДД МИН» («1 0 0») или «0» (навсегда).",
+        )
+
+    target_user: User | None = None
+    if raw_identifier.isdigit() and int(raw_identifier) > 0:
+        tg_id = int(raw_identifier)
+        target_user = await db.get_user_by_telegram_id(session, tg_id)
+        if target_user is None:
+            resolved_username: str | None = None
+            resolved_full_name = f"User {tg_id}"
+            try:
+                chat = await runtime.bot.get_chat(tg_id)
+                resolved_username = chat.username
+                parts = [p for p in (chat.first_name, chat.last_name) if p]
+                if parts:
+                    resolved_full_name = " ".join(parts)
+            except TelegramAPIError:
+                pass
+            target_user = await db.upsert_user(
+                session,
+                telegram_id=tg_id,
+                username=resolved_username,
+                full_name=resolved_full_name,
+            )
+    else:
+        username_match = _USERNAME_RE.fullmatch(raw_identifier)
+        if username_match is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Введите корректный числовой Telegram ID или @username.",
+            )
+        target_user = await db.get_user_by_username(session, f"@{username_match.group(1)}")
+        if target_user is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Пользователь не найден в базе бота. Попросите его запустить /start или укажите его Telegram ID.",
+            )
+
+    platform_sub = await db.grant_or_extend_platform_access(
+        session,
+        user_id=target_user.id,
+        duration_minutes=duration_minutes,
+    )
+
+    expiry_label = (
+        "Навсегда"
+        if platform_sub.expires_at is None
+        else f"до {platform_sub.expires_at.strftime('%d.%m.%Y %H:%M UTC')}"
+    )
+    try:
+        await runtime.bot.send_message(
+            chat_id=target_user.telegram_id,
+            text=(
+                "💼 <b>Вам выдан доступ владельца к функциям бота!</b>\n\n"
+                f"📅 Срок доступа: <b>{escape_html(expiry_label)}</b>"
+            ),
+        )
+    except (TelegramForbiddenError, TelegramBadRequest, TelegramAPIError) as exc:
+        logger.warning(
+            "WebApp admin grant-access: could not notify user=%s: %s",
+            target_user.telegram_id,
+            exc,
+        )
+
+    return {
+        "ok": True,
+        "user": {
+            "id": target_user.id,
+            "telegram_id": target_user.telegram_id,
+            "username": target_user.username,
+            "full_name": target_user.full_name,
+        },
+        "expires_at": _iso_utc(platform_sub.expires_at),
+        "duration_label": format_duration(duration_minutes),
+    }
+
+
+@router.post("/api/webapp/admin/channels/{channel_id}/toggle")
+async def webapp_admin_toggle_channel(
+    channel_id: int,
+    _admin: User = Depends(require_super_admin),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Pause or re-activate any channel on the platform."""
+    channel = await db.get_channel_by_id(session, channel_id)
+    if channel is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Канал не найден.",
+        )
+
+    updated = await db.update_channel(
+        session,
+        channel,
+        is_active=not channel.is_active,
+    )
+    return {
+        "ok": True,
+        "channel_id": updated.id,
+        "is_active": updated.is_active,
+    }
+
+
+@router.post("/api/webapp/admin/run-cron")
+async def webapp_admin_run_cron(
+    _admin: User = Depends(require_super_admin),
+) -> dict[str, Any]:
+    """Trigger subscription & platform SaaS expiration/reminder audit immediately."""
+    runtime = get_runtime()
+    result = await check_subscriptions(
+        bot=runtime.bot,
+        session_maker=runtime.session_maker,
+        root_admin_ids=runtime.settings.ADMIN_IDS,
+    )
+    return {
+        "ok": True,
+        **result.to_dict(),
     }
