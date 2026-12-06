@@ -37,11 +37,10 @@ from bot.utils import (
     build_channel_deeplink,
     escape_html,
     format_duration,
-    get_db_session,
-    get_webapp_user,
     parse_duration_input,
     utcnow,
 )
+from bot.utils.webapp_auth import get_db_session, get_webapp_user
 
 logger = logging.getLogger(__name__)
 

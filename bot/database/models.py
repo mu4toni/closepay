@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import StrEnum
 
 from sqlalchemy import (
@@ -17,7 +17,10 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
-from bot.utils.formatting import utcnow
+
+def _utcnow() -> datetime:
+    """Return current UTC time as a naive datetime compatible with SQLite and PostgreSQL."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class SubscriptionStatus(StrEnum):
@@ -75,7 +78,7 @@ class User(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=utcnow,
+        default=_utcnow,
         server_default=func.now(),
         nullable=False,
     )
@@ -311,8 +314,8 @@ class PlatformSubscription(Base):
     reminded_3d: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=utcnow,
-        onupdate=utcnow,
+        default=_utcnow,
+        onupdate=_utcnow,
         server_default=func.now(),
         nullable=False,
     )
@@ -393,7 +396,7 @@ class Payment(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=utcnow,
+        default=_utcnow,
         server_default=func.now(),
         nullable=False,
     )
