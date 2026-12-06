@@ -152,7 +152,6 @@ app = FastAPI(
 app.include_router(webapp_router)
 
 
-@app.get("/")
 @app.get("/api/health")
 async def healthcheck() -> dict[str, str]:
     """Lightweight liveness check endpoint."""

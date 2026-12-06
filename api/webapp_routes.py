@@ -199,6 +199,7 @@ async def _create_single_use_invite(
 # ---------------------------------------------------------------------------
 
 
+@router.get("/", response_class=HTMLResponse)
 @router.get("/webapp", response_class=HTMLResponse)
 async def serve_webapp() -> HTMLResponse:
     """Serve the single-file Telegram Mini App HTML frontend."""
